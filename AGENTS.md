@@ -10,25 +10,68 @@ This repository is a fork of the rosco_m68k project, maintained at:
 - Development branch: `feature/kilo-editor`
 - Base commit: `78fcb15`
 
-The current task is to port the original Kilo text editor by antirez to the rosco_m68k single-board computer.
+The task is to port the original Kilo text editor by antirez to the rosco_m68k single-board computer.
+This is a hobby retrocomputing project: keep technical accuracy, safety and reproducibility, but
+avoid unnecessary process.
 
-**Target hardware: Motorola MC68010 CPU.**
+**Target hardware: Motorola MC68010 CPU at 10 MHz, 5 MiB RAM.**
 
-The project already includes a custom POSIX-like `libtermios 1.0` library, integrated into the software build system and validated on real hardware.
+The project includes a custom POSIX-like `libtermios 1.0` library, integrated into the software build
+system and validated on real hardware.
 
 Read `docs/KILO_PORTING_CONTEXT.md` before making changes related to the Kilo port.
 
-### Resume after restart — current checkpoint
+## Current state — M2.3 FINAL (committed and pushed, 2026-11-30)
 
-Before any development action, read `docs/KILO_F3_CHECKPOINT.md` as well as
-`docs/KILO_PORTING_CONTEXT.md` and this file. The F3 checkpoint supersedes older
-next-step lists; preserve all uncommitted work. F3-I1 is hardware-validated:
-12/12 scenarios PASS on real MC68010, as reported by the user on 2026-11-13.
-Tera Term is now preferred, with DELETE and Ctrl-Q configured to the same
-codes as PuTTY. UART overrun was not directly measured; the tested results
-do not guarantee lossless transfer under arbitrary load. Wait for explicit
-instructions before further tests, F2, implementation, staging, commit or push.
+- Kilo68k (`code/software/kilo68k/`) is a RAM-only editor with a 128 KiB gap buffer
+  (131072 bytes including line separators) and RX servicing fixes RXFIX1–RXFIX3.
+  Open and Save are not implemented.
+- Technical reference: `docs/KILO_M23_FINAL_CHECKPOINT.md` and `code/software/kilo68k/README.md`.
+- Git: `feature/kilo-editor` at `4d69549dace18da88acfa5211e3592a69b9f6bca`
+  (tree `f570d3bcb9358ae17c4c86810c46e3191fba7954`), pushed to the fork and verified there;
+  three M2.3 commits on top of `6b55ee2543c0eb5a449fd0ecfde1131320d0bedb`.
+- Resume procedure and expected working-tree state:
+  `/home/pavelk/rosco/KILO68K_POST_M23_RESUME_2026-11-30.md`.
+- Closing evidence: `/home/pavelk/rosco/kilo68k_diag/M23_GITFIN_F5_2026-11-30/M23_GIT_FINALIZATION_CHECKPOINT.md`.
 
+### Verified build identities
+
+| Build | Image | Status |
+| --- | --- | --- |
+| Clean Source Build (committed sources, libraries built from them) | 9736 B, SHA-256 `c92fc8dc6b257ff7d7844c4559dc31c70bd2061088510073b85446e1ca44f1bc`, CRC-32 `0xCF2C576F` | reproducible; **not tested on hardware** |
+| Historical Reference Reproduction (same, plus the archived historical `libm.a`) | **KM23R3.BIN**, 9736 B, SHA-256 `3a39f5a5384ca63d81bb3ec2466e9883a9db28dbcd54b0fcaa7269e82ef12389`, CRC-32 `0xF554075B` | hardware-validated (12/12) |
+
+The historical `libm.a` (1928814 B, SHA-256 `61a037e79359bd492ed2677566c49decf7cf015592517ba50fc9caea89f48acb`)
+is an archived reproduction input outside Git, not a project dependency. Never add it to Git.
+
+### Validation actually performed
+
+- Offline: host C tests 96/96 and SYNCFIX2 sender tests 47/47 (143/143), CAP128 tools 18/18.
+- Hardware (operator, real MC68010): KM23R3 12/12 PASS — H3-C1–C10, DIAG1 Stage 1, CAP128
+  (128 KiB fill, gap moves of 131072 and 65472 B), zero detected data losses.
+- Committed-tree builds: clean build and historical reproduction both reproduced.
+- Limits: content checked via screens and a host model, not a direct RAM read; no flow
+  control and the 512-byte RX FIFO overflow is fatal; maximum throughput and DUART overrun
+  were not measured.
+
+### Historical and separate context
+
+- M3.1 (read-only SD/FAT profile, `docs/KILO_M31_H1_D3_G1_FINAL_CHECKPOINT.md`) is separate
+  from the editor. Its full manual audit is CONDITIONAL; its H1-D3-H1 hardware smoke test
+  passed per operator report. Re-assess the M3.1 evidence before designing file I/O.
+- `docs/KILO_F3_CHECKPOINT.md` and other older checkpoints are historical; their status
+  statements and next-step lists are not current state and not authorization.
+- D07 (D07-E2-H1) is CLOSED.
+
+## Next development priorities (not yet authorized)
+
+1. Targeted hardware smoke test of the Clean Source Build image.
+2. Library archive build audit (stale objects in installed archives, see the M2.3 checkpoint).
+3. File I/O capability audit (`sdfat.h`, `basicio.h`, `machine.h`, M3.1 profile).
+4. Safe read-only Open implementation.
+5. Save implementation only after write-path reliability is established.
+
+Do not assume working POSIX file operations or safe FAT write semantics.
 
 ## Development principles
 
@@ -41,16 +84,53 @@ instructions before further tests, F2, implementation, staging, commit or push.
 7. Do not delete existing source files, test programs, archives, or backups without explicit approval.
 8. Explain significant architectural decisions and trade-offs before implementing them.
 9. Never claim that hardware functionality has been verified unless the user has actually tested it on the physical board.
+10. Keep process proportional to risk: prefer technically coherent small changes, targeted tests and
+    short reports; do not add formal approval stages without a technical reason.
+
+## Project Language Policy
+
+All new or updated project material must be in English:
+
+- documentation, README files, user and developer guides;
+- source code comments, assembly comments, Makefile comments;
+- Python comments and docstrings, test descriptions;
+- build and diagnostic messages, user-facing application messages;
+- AI agent and developer instructions;
+- Git commit messages.
+
+Communication with the owner may be in Czech. Historical evidence stays authentic and is never
+rewritten only to meet this policy. Do not translate upstream rosco_m68k sources wholesale.
 
 ## Build and target constraints
 
 - Primary hardware target: MC68010.
-- Compiler toolchain: m68k-elf-rosco GCC 13.3.1, subject to local verification.
+- Compiler toolchain: m68k-elf-rosco GCC 13.3.1, vasm 1.9d (verified 2026-11-30); check tool
+  versions outside the repository so that no stray output files are created in it.
 - The project is a freestanding embedded environment, not a full POSIX operating system.
 - Do not assume that standard Unix system calls are available.
 - Inspect actual compiler flags and linker scripts before modifying build configuration.
 - Preserve compatibility with the existing rosco_m68k build system.
 - Do not assume that successful compilation proves runtime correctness.
+
+### Build modes
+
+Both modes use a new, empty isolated directory under `/tmp`, build the libraries inside that tree
+(`make -C <tree>/code/software/libs all install`) and then the application
+(`make -C <tree>/code/software/kilo68k ROSCO_M68K_DIR=<tree>`). Never build in the working tree and never
+depend on the working tree's installed `code/software/libs/build/` (it contains a stale `libm.a`).
+
+- **Development Build** — for an authorized development task: extract the appropriate committed
+  baseline with `git archive`, then overlay only explicitly identified, task-related working files.
+  Record the source inputs (paths and SHA-256) and the build configuration. Never silently include
+  unrelated working-tree changes.
+- **Committed Tree Verification** — for verification of a committed revision: `git archive` of the
+  exact commit, without any working-tree overlay.
+
+Use cleanly built libraries by default. A historical reference reproduction may use the archived
+historical `libm.a` only when explicitly authorized, and must be documented as such.
+
+Within an approved development task, relevant builds and offline tests do not need separate
+authorization.
 
 ## Existing libtermios 1.0
 
@@ -77,21 +157,17 @@ Treat this as the established baseline. Investigate integration problems before 
 
 ## Kilo porting strategy
 
-The initial goal is a minimal, functional port of the original antirez Kilo editor, without curses or ncurses.
+The goal is a minimal, functional port of the original antirez Kilo editor, without curses or ncurses.
+Terminal input/output, screen refresh and in-RAM editing are implemented (M2.3). Remaining areas:
 
-Investigate and adapt:
-
-- Raw terminal input and keyboard handling.
-- ANSI/VT100 terminal output.
-- Terminal dimensions and screen refresh.
-- Dynamic memory allocation.
-- Standard C and POSIX dependencies.
-- File loading and saving via the existing MicroSD/FAT facilities; inspect `basicio.h`, `machine.h`, and especially `sdfat.h` and their implementations before choosing an API.
-- Build and linking requirements.
+- File loading and saving via the existing MicroSD/FAT facilities; inspect `basicio.h`, `machine.h`, and
+  especially `sdfat.h` and their implementations before choosing an API.
+- Further editor features only when needed.
 
 Prefer a working minimal editor over adding advanced features prematurely.
 
-At 38400 baud, full-screen refreshes may be slow. Measure performance before implementing redraw optimizations.
+At 38400 baud, full-screen refreshes are slow (host-measured editor cycle with a full screen is about
+0.6 s per 64-byte input batch). Measure performance before implementing redraw optimizations.
 
 ## Testing
 
@@ -99,18 +175,23 @@ At 38400 baud, full-screen refreshes may be slow. Measure performance before imp
 - Separate build verification from hardware verification.
 - Record compiler diagnostics and test outcomes accurately.
 - The user performs physical hardware testing.
-- Typical serial setup: Windows host, COM6, 38400 baud, 8N1, Tera Term.
+- Typical serial setup: Windows host, COM6, 38400 baud, 8N1, Tera Term (DELETE and Ctrl-Q as in PuTTY).
 - Do not report a test as PASS unless there is actual evidence.
 - Preserve reproducible test procedures.
+- Re-run tests only when their relevant inputs changed; otherwise cite the earlier evidence by identity.
 
 ## Git workflow
 
 - Work on `feature/kilo-editor`.
 - Keep `develop` as the established integration baseline.
-- Do not commit, push, merge, rebase, reset, or force-push without explicit user approval.
+- Do not stage, commit, push, merge, rebase, reset, or force-push without explicit user approval.
 - Never push to the upstream repository.
-- Review changes before staging or committing.
+- Review changes before staging or committing; stage by explicit path, never `git add .`.
+- Write commit messages in English; add no Co-Authored-By or other trailers unless the owner approves.
 - Do not include generated object files, binaries, logs, temporary files, or backups in commits unless explicitly requested.
+- The working tree deliberately contains unrelated uncommitted files (M3.1 and D07 evidence, senders,
+  checkpoints, and the working version of `docs/KILO_DEVELOPMENT_CHECKPOINT.md`). Preserve them;
+  never clean, revert, stash or tidy the working tree automatically.
 
 ## Collaboration
 
