@@ -1,512 +1,535 @@
-# Kilo68k — checkpoint pro pokračování po restartu
+# Kilo68k — checkpoint for resuming after a restart
 
-Zapsáno 2026-11-11, aktualizováno 2026-11-12 po potvrzení HW Testů 01–07-B.
-Dokument zachycuje stav vývoje a níže uvedený rozsah hardwarového ověření.
+## Current state — M2.3 FINAL (as of 2026-11-29)
 
-## Nejdůležitější další krok
+- **Stage M2.3 is complete and hardware-validated**: a RAM-only editor with a
+  128 KiB gap buffer and the RX servicing fixes RXFIX1–RXFIX3. Reference image
+  **KM23R3.BIN** (9736 B, SHA-256
+  `3a39f5a5384ca63d81bb3ec2466e9883a9db28dbcd54b0fcaa7269e82ef12389`, CRC-32
+  `0xF554075B`). Offline RXFIX3 143/143 PASS; KM23R3 12/12 HW PASS VERIFIED
+  (H3-C1–C10, DIAG1 Stage 1, CAP128), zero detected data losses. Details, evidence
+  limitations and the checksums of the permanent archives:
+  [KILO_M23_FINAL_CHECKPOINT.md](KILO_M23_FINAL_CHECKPOINT.md).
+- **Git state as of 2026-11-30**: the M2.3 changes were prepared as three commits
+  (code, SYNCFIX2 test sender, documentation) on the branch `feature/kilo-editor`
+  on top of commit `6b55ee2`; this document is part of the documentation commit.
+- **Next stage (not started, not authorized)**: a read-only audit of the file
+  operations available on rosco_m68k, then the design of a safe read-only file
+  open; file writing only later.
+- The latest M3.1 state is recorded in
+  [KILO_M31_H1_D3_G1_FINAL_CHECKPOINT.md](KILO_M31_H1_D3_G1_FINAL_CHECKPOINT.md)
+  (full manual audit CONDITIONAL); D07 remains closed. The M2.2-A sections below are
+  historical records, not the current state or an authorization.
 
-**M2.2-A HW Testy 01, 02-A, 02-B, 03, 04-A, 04-B, 04-C, 05-A, 05-B,
-05-C1, 05-C2, 06-A, 06-B1, 06-B2, 06-C1, 06-C2, 07-A a 07-B: PASS — potvrzeno uživatelem
-na skutečném hardware.**
-Zaznamenané testy jsou dokončeny. Nyní čekat na další instrukce; bez dalšího
-pokynu nepokračovat širším testováním, implementací dalších etap ani commitem.
+## Historical checkpoint M2.2-A
+
+Written 2026-11-11, updated 2026-11-12 after confirmation of HW Tests 01–07-B.
+This document records the development state and the scope of hardware verification stated below.
+
+## Most important next step (historical, M2.2-A)
+
+**M2.2-A HW Tests 01, 02-A, 02-B, 03, 04-A, 04-B, 04-C, 05-A, 05-B,
+05-C1, 05-C2, 06-A, 06-B1, 06-B2, 06-C1, 06-C2, 07-A and 07-B: PASS — confirmed by the user
+on real hardware.**
+The recorded tests are complete. Now wait for further instructions; without further
+instruction, do not proceed with broader testing, implementation of further stages, or a commit.
 
 ## M2.2-A HW Test 01 — PASS
 
-Výsledek zaznamenán 2026-11-12 na základě výslovného potvrzení uživatele.
-Hardware: skutečné rosco_m68k, CPU MC68010, 5 MB fyzické RAM. Terminál: PuTTY.
+Result recorded 2026-11-12 based on the user's explicit confirmation.
+Hardware: real rosco_m68k, MC68010 CPU, 5 MB physical RAM. Terminal: PuTTY.
 
-Uživatel potvrdil:
+The user confirmed:
 
-- Editor se spustí a obrazovka i stavové řádky se vykreslují správně.
-- Kurzor zůstává viditelný během psaní.
-- Sekvence `abcd` → Left dvakrát → `X` vytvoří přesně `abXcd`.
-- Kurzor je viditelně bezprostředně za `X`, před `c`.
-- Stav uvádí **Length 005/256, Cursor 003, View offset 000**.
+- The editor starts and the screen and status lines are rendered correctly.
+- The cursor remains visible while typing.
+- The sequence `abcd` → Left twice → `X` produces exactly `abXcd`.
+- The cursor is visibly immediately after `X`, before `c`.
+- The status shows **Length 005/256, Cursor 003, View offset 000**.
 
-**Hodnocení: PASS pro tento scénář.** Nejde o uzavření celé M2.2-A ani
-potvrzení ostatních scénářů: zaplnění na 256 znaků, scrolling,
-zotavení parseru a ukončení/obnova terminálu tímto testem ověřeny nejsou.
-Mazání má samostatný záznam v HW Testu 02 níže.
+**Assessment: PASS for this scenario.** This does not close the whole of M2.2-A nor
+confirm the other scenarios: filling to 256 characters, scrolling,
+parser recovery and terminal exit/restore are not verified by this test.
+Deletion has a separate record in HW Test 02 below.
 
-### Reprodukovatelný postup dokončeného HW Testu 01
+### Reproducible procedure of the completed HW Test 01
 
-1. Připojte PuTTY: Windows, COM6, 38400 baud, 8N1, flow control **None**,
-   local echo **Off**, terminál **80×25**.
-2. Na skutečné testovací desce rosco_m68k, **MC68010 s 5 MB fyzické RAM**,
-   nahrajte a spusťte existující soubor
-   `code/software/kilo68k/kilo68k.bin` obvyklým postupem rosco_m68k.
-3. Ověřte titulek editoru, stavové informace, nápovědu, trvalé varování
-   RAM ONLY a viditelný kurzor v prázdném editačním řádku 5.
-   Stav začíná Length 000, Cursor 000, View offset 000.
-4. Napište `abcd`.
-5. Stiskněte dvakrát šipku Left.
-6. Napište `X`.
-7. Ověřte text **`abXcd`**, kurzor bezprostředně za `X` (před `c`).
-   Očekávaný stav: Length 005, Cursor 003, View offset 000;
-   fyzická pozice kurzoru řádek 5, sloupec 4.
-8. **Zde zastavte a nahlaste výsledek před dalším postupem.** Uveďte
-   skutečný text, polohu kurzoru, případné odchylky a použitý terminál.
-   Výsledek uživatel potvrdil; záznam PASS je uveden výše.
+1. Connect PuTTY: Windows, COM6, 38400 baud, 8N1, flow control **None**,
+   local echo **Off**, terminal **80×25**.
+2. On the real rosco_m68k test board, **MC68010 with 5 MB of physical RAM**,
+   upload and run the existing file
+   `code/software/kilo68k/kilo68k.bin` using the usual rosco_m68k procedure.
+3. Verify the editor title, the status information, the help line, the persistent
+   RAM ONLY warning, and a visible cursor in the empty editing row 5.
+   The status starts at Length 000, Cursor 000, View offset 000.
+4. Type `abcd`.
+5. Press the Left arrow twice.
+6. Type `X`.
+7. Verify the text **`abXcd`**, with the cursor immediately after `X` (before `c`).
+   Expected status: Length 005, Cursor 003, View offset 000;
+   physical cursor position row 5, column 4.
+8. **Stop here and report the result before proceeding further.** State the
+   actual text, the cursor position, any deviations and the terminal used.
+   The user confirmed the result; the PASS record is given above.
 
-Podrobný širší plán je v `code/software/kilo68k/README.md`, ale aktuální
-první test je již dokončen a další postup čeká na instrukce. Ctrl+Q je dostupný
-jako okamžitý konec se ztrátou RAM textu; není součástí výše požadovaného
-prvního editačního testu.
+A detailed broader plan is in `code/software/kilo68k/README.md`, but the current
+first test is already complete and further work awaits instructions. Ctrl+Q is available
+as an immediate exit that discards the RAM text; it is not part of the first
+editing test required above.
 
-## M2.2-A HW Test 02 — mazání
+## M2.2-A HW Test 02 — deletion
 
-Výsledky zaznamenány 2026-11-12 na základě výslovného potvrzení uživatele.
-Hardware: skutečné rosco_m68k, CPU MC68010, 5 MB fyzické RAM.
+Results recorded 2026-11-12 based on the user's explicit confirmation.
+Hardware: real rosco_m68k, MC68010 CPU, 5 MB physical RAM.
 
 ### HW Test 02-A — Backspace: PASS
 
-- Výchozí text: `abcde`.
-- Postup: Left dvakrát, potom Backspace.
-- Potvrzený výsledek: **`abde`**.
-- Potvrzený stav: **Length 004/256, Cursor 002, View offset 000**.
+- Initial text: `abcde`.
+- Procedure: Left twice, then Backspace.
+- Confirmed result: **`abde`**.
+- Confirmed status: **Length 004/256, Cursor 002, View offset 000**.
 
-### HW Test 02-B — Delete v PuTTY: PASS
+### HW Test 02-B — Delete in PuTTY: PASS
 
-- Terminál: PuTTY.
-- Výchozí text: `abcde`.
-- Postup: Left dvakrát, potom Delete.
-- Potvrzený výsledek: **`abce`**.
-- Potvrzený stav: **Length 004/256, Cursor 003, View offset 000**.
+- Terminal: PuTTY.
+- Initial text: `abcde`.
+- Procedure: Left twice, then Delete.
+- Confirmed result: **`abce`**.
+- Confirmed status: **Length 004/256, Cursor 003, View offset 000**.
 
-### Pozorování v Tera Termu — příčina nezjištěna
+### Observation in Tera Term — cause not determined
 
-Delete se chovalo jako Backspace. Přesné odeslané bajty dosud nebyly
-zachyceny. Toto pozorování nepotvrzuje chybu implementace editoru ani
-konkrétní příčinu na straně terminálu. Bez zachycení bajtů nelze příčinu
-uzavřít; žádná úprava aplikace nebo knihoven nebyla provedena.
+Delete behaved like Backspace. The exact bytes sent have not yet been
+captured. This observation confirms neither a defect in the editor implementation nor
+a specific cause on the terminal side. Without capturing the bytes, the cause cannot
+be settled; no change to the application or the libraries has been made.
 
-PASS platí pro výše popsané scénáře; nejde o úplné ověření všech poloh
-mazání, kapacitních hranic ani uzavření celé M2.2-A. Čekat na další instrukce.
+PASS applies to the scenarios described above; this is not a complete verification of all deletion
+positions or capacity boundaries, nor a closure of the whole of M2.2-A. Wait for further instructions.
 
-## M2.2-A HW Test 03 — Home a End: PASS
+## M2.2-A HW Test 03 — Home and End: PASS
 
-Výsledek zaznamenán 2026-11-12 na základě výslovného potvrzení uživatele.
-Hardware: skutečné rosco_m68k, CPU MC68010, 5 MB fyzické RAM. Terminál: PuTTY.
+Result recorded 2026-11-12 based on the user's explicit confirmation.
+Hardware: real rosco_m68k, MC68010 CPU, 5 MB physical RAM. Terminal: PuTTY.
 
-- Home správně přesune kurzor na začátek editovatelného řádku.
-- End správně přesune kurzor na konec editovatelného řádku.
-- Obě klávesy fungují správně: **PASS**.
+- Home correctly moves the cursor to the start of the editable line.
+- End correctly moves the cursor to the end of the editable line.
+- Both keys work correctly: **PASS**.
 
-Přesné hodnoty stavového řádku nebyly pro tento test samostatně zaznamenány;
-neuvádějí se jako nezávisle zachycené výsledky. Test nepotvrzuje uzavření
-celé M2.2-A. Čekat na další instrukce.
+The exact status line values were not separately recorded for this test;
+they are not presented as independently captured results. The test does not confirm closure
+of the whole of M2.2-A. Wait for further instructions.
 
-## M2.2-A HW Test 04-A — horizontální scrolling doprava: PASS
+## M2.2-A HW Test 04-A — horizontal scrolling to the right: PASS
 
-Výsledek zaznamenán 2026-11-12 na základě výslovného potvrzení uživatele.
-Hardware: skutečné rosco_m68k, CPU MC68010, 5 MB fyzické RAM.
-Terminál: PuTTY, 38400 baud, 8N1.
+Result recorded 2026-11-12 based on the user's explicit confirmation.
+Hardware: real rosco_m68k, MC68010 CPU, 5 MB physical RAM.
+Terminal: PuTTY, 38400 baud, 8N1.
 
-Postup:
+Procedure:
 
-1. Spustit editor s prázdným řádkem.
-2. Zadat přesně 85 ASCII znaků `a`.
-3. Pozorovat stavový řádek a fyzický kurzor.
+1. Start the editor with an empty line.
+2. Enter exactly 85 ASCII characters `a`.
+3. Observe the status line and the physical cursor.
 
-Potvrzené výsledky:
+Confirmed results:
 
 - **Length 085/256, Cursor 085, View offset 006**.
-- Kurzor zůstal viditelný na editovatelném řádku.
-- Nedošlo k zalomení řádku.
+- The cursor remained visible on the editable line.
+- No line wrapping occurred.
 
-**Hodnocení: PASS.** Horizontální scrolling doprava za hranici 80sloupcového
-terminálu v tomto testu funguje správně. Výsledek nepotvrzuje scrolling
-vlevo, kapacitní hranici 256 znaků ani další nezaznamenané scénáře.
-Čekat na další instrukce.
+**Assessment: PASS.** Horizontal scrolling to the right beyond the boundary of the 80-column
+terminal works correctly in this test. The result does not confirm scrolling
+to the left, the 256-character capacity boundary, or other unrecorded scenarios.
+Wait for further instructions.
 
-## M2.2-A HW Test 04-B — návrat viewportu na začátek: PASS
+## M2.2-A HW Test 04-B — viewport return to the start: PASS
 
-Výsledek zaznamenán 2026-11-12 na základě výslovného potvrzení uživatele.
-Hardware: skutečné rosco_m68k, CPU MC68010, 5 MB fyzické RAM. Terminál: PuTTY.
+Result recorded 2026-11-12 based on the user's explicit confirmation.
+Hardware: real rosco_m68k, MC68010 CPU, 5 MB physical RAM. Terminal: PuTTY.
 
-- Výchozí stav: **Length 085/256, Cursor 085, View offset 006**.
-- Akce: jednou stisknout Home.
-- Pozorovaný stav: **Length 085/256, Cursor 000, View offset 000**.
-- Kurzor se vrátil na začátek editovatelného řádku.
+- Initial state: **Length 085/256, Cursor 085, View offset 006**.
+- Action: press Home once.
+- Observed state: **Length 085/256, Cursor 000, View offset 000**.
+- The cursor returned to the start of the editable line.
 
-**Hodnocení: PASS.** Horizontální viewport se při navigaci na začátek
-dlouhého řádku správně vrátí na offset 000. Test potvrzuje návrat pomocí
-Home, nikoli všechny varianty scrollingu vlevo nebo uzavření celé M2.2-A.
-Čekat na další instrukce.
+**Assessment: PASS.** The horizontal viewport correctly returns to offset 000 when navigating to the start
+of a long line. The test confirms the return using
+Home, not all variants of scrolling to the left nor closure of the whole of M2.2-A.
+Wait for further instructions.
 
-## M2.2-A HW Test 04-C — návrat na konec dlouhého řádku: PASS
+## M2.2-A HW Test 04-C — return to the end of a long line: PASS
 
-Výsledek zaznamenán 2026-11-12 na základě výslovného potvrzení uživatele.
-Hardware: skutečné rosco_m68k, CPU MC68010, 5 MB fyzické RAM. Terminál: PuTTY.
+Result recorded 2026-11-12 based on the user's explicit confirmation.
+Hardware: real rosco_m68k, MC68010 CPU, 5 MB physical RAM. Terminal: PuTTY.
 
-- Výchozí stav: **Length 085/256, Cursor 000, View offset 000**.
-- Akce: jednou stisknout End.
-- Pozorovaný stav: **Length 085/256, Cursor 085, View offset 006**.
-- Kurzor se vrátil na konec editovatelného řádku.
+- Initial state: **Length 085/256, Cursor 000, View offset 000**.
+- Action: press End once.
+- Observed state: **Length 085/256, Cursor 085, View offset 006**.
+- The cursor returned to the end of the editable line.
 
-**Hodnocení: PASS. HW Testy 04-A, 04-B a 04-C všechny PASS.** Horizontální
-scrolling a navigace Home/End přes hranici 80sloupcového viewportu jsou
-ověřeny pro testovaný řádek o 85 znacích. Tento výsledek nepotvrzuje jiné
-délky, všechny způsoby navigace ani uzavření celé M2.2-A.
-Čekat na další instrukce.
+**Assessment: PASS. HW Tests 04-A, 04-B and 04-C all PASS.** Horizontal
+scrolling and Home/End navigation across the boundary of the 80-column viewport are
+verified for the tested 85-character line. This result does not confirm other
+lengths, all navigation methods, or closure of the whole of M2.2-A.
+Wait for further instructions.
 
-## M2.2-A HW Test 05-A — dosažení kapacity 256 znaků: PASS
+## M2.2-A HW Test 05-A — reaching the 256-character capacity: PASS
 
-Výsledek zaznamenán 2026-11-12 na základě výslovného potvrzení uživatele.
-Hardware: skutečné rosco_m68k, CPU MC68010, 5 MB fyzické RAM.
-Terminál: PuTTY, 38400 baud, 8N1.
+Result recorded 2026-11-12 based on the user's explicit confirmation.
+Hardware: real rosco_m68k, MC68010 CPU, 5 MB physical RAM.
+Terminal: PuTTY, 38400 baud, 8N1.
 
-Postup:
+Procedure:
 
-1. Spustit kilo68k s prázdným bufferem.
-2. Zadat přesně 256 ASCII znaků `a`.
+1. Start kilo68k with an empty buffer.
+2. Enter exactly 256 ASCII characters `a`.
 
-Pozorované výsledky:
+Observed results:
 
 - **Length 256/256, Cursor 256, View offset 177**.
-- Kurzor zůstává viditelný na konci editovatelného řádku.
-- Nedošlo k zalomení řádku.
+- The cursor remains visible at the end of the editable line.
+- No line wrapping occurred.
 
-**Hodnocení: PASS.** Editor úspěšně dosáhl maximální kapacity 256 znaků
-bez pozorované chyby zobrazení nebo kurzoru. Odmítnutí 257. znaku tento
-test neověřuje; má samostatný záznam v HW Testu 05-B níže.
-Nejde o uzavření celé M2.2-A.
-Čekat na další instrukce.
+**Assessment: PASS.** The editor successfully reached the maximum capacity of 256 characters
+without any observed display or cursor error. Rejection of the 257th character is not
+verified by this test; it has a separate record in HW Test 05-B below.
+This is not a closure of the whole of M2.2-A.
+Wait for further instructions.
 
-## M2.2-A HW Test 05-B — odmítnutí vložení nad kapacitu: PASS
+## M2.2-A HW Test 05-B — rejection of insertion beyond capacity: PASS
 
-Výsledek zaznamenán 2026-11-12 na základě výslovného potvrzení uživatele.
-Hardware: skutečné rosco_m68k, CPU MC68010, 5 MB fyzické RAM.
-Terminál: PuTTY, 38400 baud, 8N1.
+Result recorded 2026-11-12 based on the user's explicit confirmation.
+Hardware: real rosco_m68k, MC68010 CPU, 5 MB physical RAM.
+Terminal: PuTTY, 38400 baud, 8N1.
 
-Výchozí stav:
+Initial state:
 
-- Buffer obsahuje přesně 256 ASCII znaků `a`.
+- The buffer contains exactly 256 ASCII characters `a`.
 - **Length 256/256, Cursor 256, View offset 177**.
 
-Akce: pokusit se vložit jeden další ASCII znak `X`.
+Action: attempt to insert one more ASCII character `X`.
 
-Pozorované výsledky:
+Observed results:
 
-- **Length 256/256, Cursor 256, View offset 177** — beze změny.
-- Editor zůstal funkční.
-- Diagnostická hláška: `FULL - insertion rejected; text and cursor unchanged`.
+- **Length 256/256, Cursor 256, View offset 177** — unchanged.
+- The editor remained functional.
+- Diagnostic message: `FULL - insertion rejected; text and cursor unchanged`.
 
-**Hodnocení: PASS.** Editor správně odmítl vložení nad kapacitu 256 znaků
-a zachoval pozorovaný stav editoru. **HW Testy 05-A a 05-B oba PASS.**
-Tento scénář ověřuje odmítnutí při kurzoru na konci plného řádku;
-nepotvrzuje odmítnutí ve všech ostatních pozicích ani uzavření celé M2.2-A.
-Čekat na další instrukce.
+**Assessment: PASS.** The editor correctly rejected insertion beyond the 256-character capacity
+and preserved the observed editor state. **HW Tests 05-A and 05-B both PASS.**
+This scenario verifies rejection with the cursor at the end of a full line;
+it does not confirm rejection at all other positions nor closure of the whole of M2.2-A.
+Wait for further instructions.
 
-## M2.2-A HW Test 05-C — uvolnění místa a opětovné vložení: PASS
+## M2.2-A HW Test 05-C — freeing space and inserting again: PASS
 
-Konečné výsledky zaznamenány 2026-11-12 na základě výslovného potvrzení
-uživatele. Hardware: skutečné rosco_m68k, CPU MC68010, 5 MB fyzické RAM.
-Terminál: PuTTY, 38400 baud, 8N1.
+Final results recorded 2026-11-12 based on the user's explicit
+confirmation. Hardware: real rosco_m68k, MC68010 CPU, 5 MB physical RAM.
+Terminal: PuTTY, 38400 baud, 8N1.
 
-### HW Test 05-C1 — Backspace z plného řádku: PASS
+### HW Test 05-C1 — Backspace from a full line: PASS
 
-- Výchozí stav: **Length 256/256, Cursor 256, View offset 177**.
-- Akce: jednou stisknout Backspace.
-- Pozorovaný stav: **Length 255/256, Cursor 255, View offset 177**.
-- Kurzor zůstal viditelný.
+- Initial state: **Length 256/256, Cursor 256, View offset 177**.
+- Action: press Backspace once.
+- Observed state: **Length 255/256, Cursor 255, View offset 177**.
+- The cursor remained visible.
 
-### HW Test 05-C2 — vložení po uvolnění místa: PASS
+### HW Test 05-C2 — insertion after freeing space: PASS
 
-- Výchozí stav: **Length 255/256, Cursor 255, View offset 177**.
-- Akce: vložit jeden ASCII znak `X`.
-- Pozorovaný stav: **Length 256/256, Cursor 256, View offset 177**.
-- Znak `X` byl přijat a byl viditelný na konci řádku.
+- Initial state: **Length 255/256, Cursor 255, View offset 177**.
+- Action: insert one ASCII character `X`.
+- Observed state: **Length 256/256, Cursor 256, View offset 177**.
+- The character `X` was accepted and was visible at the end of the line.
 
-**Souhrn: HW Testy 05-A, 05-B, 05-C1 a 05-C2 všechny PASS.** Editor
-v testovaných scénářích správně zvládá kapacitní limit 256 znaků, odmítne
-další vložení a po uvolnění místa znovu přijímá vstup.
-**Tato hardwarová pozorování nepředstavují formální důkaz paměťové
-bezpečnosti.** Nepotvrzují všechny pozice editace ani uzavření celé M2.2-A.
-Čekat na další instrukce.
+**Summary: HW Tests 05-A, 05-B, 05-C1 and 05-C2 all PASS.** In the tested
+scenarios, the editor correctly handles the 256-character capacity limit, rejects
+further insertion, and accepts input again after space is freed.
+**These hardware observations do not constitute a formal proof of memory
+safety.** They do not confirm all editing positions nor closure of the whole of M2.2-A.
+Wait for further instructions.
 
-## M2.2-A HW Test 06 — editace dlouhého řádku při aktivním scrollingu: PASS
+## M2.2-A HW Test 06 — editing a long line with active scrolling: PASS
 
-Výsledky zaznamenány 2026-11-12 na základě výslovného potvrzení uživatele.
-Hardware: skutečné rosco_m68k, CPU MC68010, 5 MB fyzické RAM.
-Terminál: PuTTY, 38400 baud, 8N1.
+Results recorded 2026-11-12 based on the user's explicit confirmation.
+Hardware: real rosco_m68k, MC68010 CPU, 5 MB physical RAM.
+Terminal: PuTTY, 38400 baud, 8N1.
 
-### HW Test 06-A — výchozí dlouhý řádek: PASS
+### HW Test 06-A — initial long line: PASS
 
-- Zadáno 85 ASCII znaků `a`.
-- Potvrzený stav: **Length 085/256, Cursor 085, View offset 006**.
-- Kurzor viditelný, bez zalomení řádku.
+- Entered 85 ASCII characters `a`.
+- Confirmed status: **Length 085/256, Cursor 085, View offset 006**.
+- Cursor visible, no line wrapping.
 
-### HW Test 06-B1 — pohyb vlevo: PASS
+### HW Test 06-B1 — moving left: PASS
 
-- Akce: desetkrát stisknout Left.
-- Potvrzený stav: **Length 085/256, Cursor 075, View offset 006**.
-- Kurzor zůstal viditelný.
+- Action: press Left ten times.
+- Confirmed status: **Length 085/256, Cursor 075, View offset 006**.
+- The cursor remained visible.
 
-### HW Test 06-B2 — vložení při scrollovaném viewportu: PASS
+### HW Test 06-B2 — insertion with a scrolled viewport: PASS
 
-- Akce: vložit `X` na pozici kurzoru 75.
-- Potvrzený stav: **Length 086/256, Cursor 076, View offset 006**.
-- `X` je viditelné, kurzor bezprostředně za ním.
+- Action: insert `X` at cursor position 75.
+- Confirmed status: **Length 086/256, Cursor 076, View offset 006**.
+- `X` is visible, with the cursor immediately after it.
 
 ### HW Test 06-C1 — Backspace: PASS
 
-- Akce: jednou stisknout Backspace.
-- Potvrzený stav: **Length 085/256, Cursor 075, View offset 006**.
-- `X` odstraněno, kurzor viditelný.
+- Action: press Backspace once.
+- Confirmed status: **Length 085/256, Cursor 075, View offset 006**.
+- `X` removed, cursor visible.
 
 ### HW Test 06-C2 — Delete: PASS
 
-- Akce: jednou stisknout Delete.
-- Potvrzený stav: **Length 084/256, Cursor 075, View offset 006**.
-- Odstraněn jeden znak `a`.
+- Action: press Delete once.
+- Confirmed status: **Length 084/256, Cursor 075, View offset 006**.
+- One character `a` removed.
 
-**Souhrn: HW Testy 06-A, 06-B1, 06-B2, 06-C1 a 06-C2 všechny PASS.**
-Editace a navigace uvnitř dlouhého řádku při aktivním horizontálním scrollingu
-fungují správně v testovaných scénářích. Nejde o ověření všech pozic nebo
-uzavření celé M2.2-A. Čekat na další instrukce.
+**Summary: HW Tests 06-A, 06-B1, 06-B2, 06-C1 and 06-C2 all PASS.**
+Editing and navigation within a long line with active horizontal scrolling
+work correctly in the tested scenarios. This is not a verification of all positions nor
+closure of the whole of M2.2-A. Wait for further instructions.
 
-## M2.2-A HW Test 07-A — ukončení přes Ctrl+Q: PASS
+## M2.2-A HW Test 07-A — exit via Ctrl+Q: PASS
 
-Výsledek zaznamenán 2026-11-12 na základě výslovného potvrzení uživatele.
-Hardware: skutečné rosco_m68k, CPU MC68010, 5 MB fyzické RAM.
-Terminál: PuTTY, 38400 baud, 8N1.
+Result recorded 2026-11-12 based on the user's explicit confirmation.
+Hardware: real rosco_m68k, MC68010 CPU, 5 MB physical RAM.
+Terminal: PuTTY, 38400 baud, 8N1.
 
-- Výchozí stav: **Length 084/256, Cursor 075, View offset 006**.
-- Akce: jednou stisknout Ctrl+Q.
+- Initial state: **Length 084/256, Cursor 075, View offset 006**.
+- Action: press Ctrl+Q once.
 
-Pozorované výsledky:
+Observed results:
 
-- Editor Kilo68k se ukončil.
-- Řízení se vrátilo firmware rosco_m68k.
-- Systém provedl warm boot.
-- Nebylo pozorováno zamrznutí programu.
+- The Kilo68k editor exited.
+- Control returned to the rosco_m68k firmware.
+- The system performed a warm boot.
+- No program hang was observed.
 
-**Hodnocení: PASS. Warm boot je očekávané chování platformy po ukončení
-programu, nikoli chyba.** Tento test sám nepotvrzuje funkčnost terminálového
-vstupu a výstupu po warm bootu; následná reakce na Enter je zaznamenána
-samostatně v HW Testu 07-B níže.
-Nejde o samostatné ověření všech kroků obnovy terminálu ani uzavření celé
-M2.2-A. Čekat na další instrukce.
+**Assessment: PASS. A warm boot is the expected platform behaviour after a program
+exits, not a fault.** This test alone does not confirm that terminal
+input and output work after the warm boot; the subsequent response to Enter is recorded
+separately in HW Test 07-B below.
+This is not a separate verification of all terminal restore steps nor closure of the whole of
+M2.2-A. Wait for further instructions.
 
-## M2.2-A HW Test 07-B — reakce firmware po warm bootu: PASS
+## M2.2-A HW Test 07-B — firmware response after warm boot: PASS
 
-Výsledek zaznamenán 2026-11-12 na základě výslovného potvrzení uživatele.
-Hardware: skutečné rosco_m68k, CPU MC68010, 5 MB fyzické RAM.
-Terminál: PuTTY, COM6, 38400 baud, 8N1.
+Result recorded 2026-11-12 based on the user's explicit confirmation.
+Hardware: real rosco_m68k, MC68010 CPU, 5 MB physical RAM.
+Terminal: PuTTY, COM6, 38400 baud, 8N1.
 
-- Výchozí podmínka: Kilo68k bylo ukončeno pomocí Ctrl+Q a rosco_m68k
-  provedlo očekávaný warm boot.
-- Akce: po warm bootu stisknout Enter v PuTTY.
-- Pozorovaný výsledek: firmware rosco_m68k správně zareagovalo na Enter.
+- Precondition: Kilo68k was exited using Ctrl+Q and the rosco_m68k
+  performed the expected warm boot.
+- Action: after the warm boot, press Enter in PuTTY.
+- Observed result: the rosco_m68k firmware responded correctly to Enter.
 
-**Hodnocení: PASS pro ověřenou terminálovou interakci. HW Testy 07-A
-a 07-B oba PASS.** Kilo68k se ukončí přes Ctrl+Q, platforma provede
-očekávaný warm boot a sériový vstup firmware zůstává poté funkční,
-jak potvrzuje reakce na Enter.
+**Assessment: PASS for the verified terminal interaction. HW Tests 07-A
+and 07-B both PASS.** Kilo68k exits via Ctrl+Q, the platform performs
+the expected warm boot, and the firmware serial input remains functional afterwards,
+as confirmed by the response to Enter.
 
-Tento výsledek neznamená, že byla nezávisle ověřena všechna nastavení
-terminálu nebo všechny kroky jejich obnovy. Nejde o uzavření celé M2.2-A.
-Čekat na další instrukce.
+This result does not mean that all terminal settings or all of their restore steps
+have been independently verified. This is not a closure of the whole of M2.2-A.
+Wait for further instructions.
 
-## Repozitáře a větev
+## Repositories and branch
 
-- Pracovní repozitář: `/home/pavelk/rosco/rosco_m68k` (`~/rosco/rosco_m68k`).
+- Working repository: `/home/pavelk/rosco/rosco_m68k` (`~/rosco/rosco_m68k`).
 - Fork / origin: `https://github.com/PavelKCZ/rosco_m68k`.
 - Upstream rosco: `https://github.com/rosco-m68k/rosco_m68k`.
-- Ověřená aktuální větev: `feature/kilo-editor`.
+- Verified current branch: `feature/kilo-editor`.
 - HEAD: `b67ae1d38e48e4ff185305be3adad7315795265b`.
-- Poslední commit: `feat(kilo): add hardware-validated M2.1 terminal prototype`.
-- Lokální reference `origin/feature/kilo-editor` ukazuje na tentýž commit.
-  Uživatel potvrdil dokončení push M2.1; při zápisu checkpointu nebyl
-  kontaktován vzdálený server.
-- `develop` je integrační baseline; neměnit ani do něj neslučovat.
-- Původní antirez Kilo je samostatně v `/home/pavelk/rosco/kilo-upstream`,
-  analyzovaný commit `323d93b29bd89a2cb446de90c4ed4fea1764176e`.
-  Původní checkout se nemění.
-- Před pokračováním přečíst `AGENTS.md`, `docs/KILO_PORTING_CONTEXT.md`,
-  tento checkpoint a README obou aplikací. Komunikovat česky.
+- Last commit: `feat(kilo): add hardware-validated M2.1 terminal prototype`.
+- The local reference `origin/feature/kilo-editor` points to the same commit.
+  The user confirmed that the M2.1 push was completed; the remote server was not
+  contacted while writing the checkpoint.
+- `develop` is the integration baseline; do not change it or merge into it.
+- The original antirez Kilo is kept separately in `/home/pavelk/rosco/kilo-upstream`,
+  analysed commit `323d93b29bd89a2cb446de90c4ed4fea1764176e`.
+  The original checkout is not modified.
+- Before continuing, read `AGENTS.md`, `docs/KILO_PORTING_CONTEXT.md`,
+  this checkpoint and the READMEs of both applications. Communicate in Czech.
 
-## Hotové milníky
+## Completed milestones (historical, as of M2.2-A)
 
 ### libtermios 1.0
 
-Stabilní baseline v `code/software/libs/src/termios/`. **78/78 scénářů
-prošlo na skutečném MC68010 hardware.** Podporuje kanonický i nekanonický
-vstup a ověřené chování VMIN/VTIME. Jde o softwarové handles nad firmware
-character-device API, nikoli Unixové deskriptory. Neměnit knihovnu kvůli
-integraci editoru. Toto ověření neprokazuje správnost nového editoru.
+Stable baseline in `code/software/libs/src/termios/`. **78/78 scenarios
+passed on real MC68010 hardware.** It supports both canonical and noncanonical
+input and verified VMIN/VTIME behaviour. These are software handles over the firmware
+character-device API, not Unix descriptors. Do not change the library for the sake of
+editor integration. This verification does not prove the correctness of the new editor.
 
-### M2.1 — sériový terminálový prototyp
+### M2.1 — serial terminal prototype
 
-Dokončen, sestaven, uživatelem hardwarově validován a commitnut jako
-`b67ae1d` (úplný hash výše). Aplikace: `code/software/kilo_terminal_test/`.
-Potvrzeno: vykreslení, běžné znaky a hex výpis, šipky, speciální klávesy
-(bez jednotlivého inventáře), Ctrl+A/B/C/P jako 01/02/03/10, q/Q jako 71/51,
-ukončení skutečným bajtem 11 přes Tera Term a Ctrl+Q v PuTTY. Po normálním
-ukončení následovalo očekávané chování firmware/resetu. Detaily jsou v README
-M2.1. M2.1 během M2.2-A ani ukládání checkpointu nebylo měněno.
+Completed, built, hardware-validated by the user and committed as
+`b67ae1d` (full hash above). Application: `code/software/kilo_terminal_test/`.
+Confirmed: rendering, ordinary characters and hex dump, arrow keys, special keys
+(without an individual inventory), Ctrl+A/B/C/P as 01/02/03/10, q/Q as 71/51,
+exit by an actual byte 11 via Tera Term and by Ctrl+Q in PuTTY. A normal
+exit was followed by the expected firmware/reset behaviour. Details are in the M2.1
+README. M2.1 was not changed during M2.2-A or while saving the checkpoint.
 
-## Schválená architektura M2.2
+## Approved M2.2 architecture
 
-- Samostatná aplikace `code/software/kilo68k/`; M2.1 zůstává referenční test.
-- Zachovat koncepty Kilo: textové řádky, explicitní délky, logický kurzor,
-  viewport a ANSI vykreslování. Nepřebírat upstream nezměněný.
-- Oddělit malý terminálový modul od editoru; hlavní smyčka má společný cleanup.
-- Bez curses, Unix ioctl, signálů, atexit a předpokladu plného POSIX runtime.
-- Statická paměť a omezené buffery; nepřidávat heap jen kvůli větší RAM.
-- Schválená a implementovaná etapa **M2.2-A je pouze jeden řádek / 256 znaků**.
-- Architektonický plán následně uvažoval víceřádkovou etapu B (64×256),
-  navigaci C a odolnost/uzavření D. Tyto další etapy nejsou nyní povolením
-  k implementaci. Nezahajovat je bez nového schválení.
-- Žádné otevření/ukládání souborů ani FAT/MicroSD v M2.2-A. Budoucí ukládání
-  potřebuje vlastní analýzu write safety: existující FAT flush/close
-  nepropagují všechny chyby a upstream truncate+write není bezpečnostní záruka.
-- Upstream má nekontrolované malloc/realloc, závislost na memmove a vady
-  aktualizace délky/renderu či posunu kurzoru. Adaptace se jim vyhýbá;
-  stabilní knihovny se neopravují ani nepřepisují v rámci editoru.
-- Upstream BSD 2-Clause copyright, podmínky a disclaimer jsou zachovány
-  v aplikačním LICENSE; přikládat také k distribuovaným binárkám.
+- Separate application `code/software/kilo68k/`; M2.1 remains the reference test.
+- Preserve the Kilo concepts: text lines, explicit lengths, a logical cursor,
+  a viewport and ANSI rendering. Do not adopt upstream unchanged.
+- Separate a small terminal module from the editor; the main loop has a common cleanup.
+- No curses, Unix ioctl, signals, atexit, or assumption of a full POSIX runtime.
+- Static memory and bounded buffers; do not add a heap merely because of larger RAM.
+- The approved and implemented stage **M2.2-A is a single line / 256 characters only**.
+- The architecture plan subsequently considered a multiline stage B (64×256),
+  navigation C and robustness/closure D. These further stages are not currently an authorization
+  to implement. Do not start them without a new approval.
+- No file open/save and no FAT/MicroSD in M2.2-A. Future saving
+  needs its own write-safety analysis: the existing FAT flush/close
+  do not propagate all errors, and upstream truncate+write is not a safety guarantee.
+- Upstream has unchecked malloc/realloc, a dependency on memmove, and defects in
+  length/render updates or cursor movement. The adaptation avoids them;
+  stable libraries are not fixed or rewritten as part of the editor.
+- The upstream BSD 2-Clause copyright, conditions and disclaimer are preserved
+  in the application LICENSE; include it also with distributed binaries.
 
-## Potvrzený hardware a paměť
+## Confirmed hardware and memory
 
-Uživatel výslovně potvrdil: **základní konfigurace 1 MB fyzické RAM,
-rozšířená 5 MB; aktuální testovací MC68010 deska má 5 MB**. Nejde o odhad
-z linkerového skriptu. Kapacita fyzické RAM není velikost paměti dostupné
-aplikaci. Pro budoucí větší alokace prohlédnout firmware report, linker,
-startup, stack a mapu.
+The user explicitly confirmed: **base configuration 1 MB of physical RAM,
+expanded 5 MB; the current MC68010 test board has 5 MB**. This is not an estimate
+derived from the linker script. Physical RAM capacity is not the size of memory available
+to the application. For future larger allocations, inspect the firmware report, linker,
+startup, stack and map.
 
-Aktuální build používá existující sériový linkerový skript
-`libs/build/lib/ld/serial/hugerom_rosco_m68k_program.ld`, základní RAM oblast
-1 MB, load adresu 0x40000 a run adresu 0x2000. Startup nastaví stack podle
-SDB_MEMSIZE. Samotný symbol _STACK_SIZE není kontrolou kolize stacku;
-bez libheap není aktivována jeho 32KiB rezerva. Rozšířených 5 MB skript
-automaticky nevystavuje všem sekcím aplikace. Prototyp je malý a statický;
-praktická kompatibilita s 1 MB se zachovává, ale nebyla na desce otestována.
+The current build uses the existing serial linker script
+`libs/build/lib/ld/serial/hugerom_rosco_m68k_program.ld`, a base RAM region of
+1 MB, load address 0x40000 and run address 0x2000. The startup sets the stack according to
+SDB_MEMSIZE. The _STACK_SIZE symbol by itself is not a stack collision check;
+without libheap its 32KiB reserve is not activated. The script does not automatically expose the expanded 5 MB
+to all application sections. The prototype is small and static;
+practical 1 MB compatibility is maintained, but it has not been tested on the board.
 
-RAM fakta jsou zaznamenána zde a v README nové aplikace. Původní
-`docs/KILO_PORTING_CONTEXT.md` v této relaci zůstává beze změny.
+The RAM facts are recorded here and in the README of the new application. The original
+`docs/KILO_PORTING_CONTEXT.md` remains unchanged in this session.
 
-## Současná implementace M2.2-A
+## M2.2-A implementation (historical)
 
-Všech devět nových aplikačních souborů je na disku, zatím nesledovaných Gitem:
+All nine new application files are on disk, not yet tracked by Git:
 
-| Soubor pod `code/software/kilo68k/` | Účel |
+| File under `code/software/kilo68k/` | Purpose |
 | --- | --- |
-| `main.c` | Statický dokument, hlavní smyčka, jediná cesta cleanup |
-| `terminal.c` | Inicializace/obnova libtermios, parser, kontrolované zápisy |
-| `terminal.h` | Terminálové API a kódy kláves |
-| `editor.c` | Editační operace, viewport, bounded ANSI frame |
-| `editor.h` | Stav editoru, délka a limity |
-| `Makefile` | Existující build konvence, CPU/ARCH/TUNE 68010 |
-| `.gitignore` | Ignoruje o/elf/bin/dis/map/sym |
-| `README.md` | Funkčnost, limity, build, host testy a širší HW postup |
-| `LICENSE` | Původní upstream BSD 2-Clause licence |
+| `main.c` | Static document, main loop, single cleanup path |
+| `terminal.c` | libtermios initialization/restore, parser, checked writes |
+| `terminal.h` | Terminal API and key codes |
+| `editor.c` | Editing operations, viewport, bounded ANSI frame |
+| `editor.h` | Editor state, length and limits |
+| `Makefile` | Existing build conventions, CPU/ARCH/TUNE 68010 |
+| `.gitignore` | Ignores o/elf/bin/dis/map/sym |
+| `README.md` | Functionality, limits, build, host tests and broader HW procedure |
+| `LICENSE` | Original upstream BSD 2-Clause licence |
 
-Funkčnost:
+Functionality:
 
-- Jeden řádek: nejvýše 256 tisknutelných ASCII znaků 20–7E, pole 257 B.
-- Explicitní length/cursor/offset; NUL zachován. Plný řádek odmítá vložení
-  bez změny textu, délky nebo kurzoru a zobrazí FULL.
-- Left/Right, Home/End, Backspace (08 i 7F) a dopředný Delete.
-- Enter, Tab, Up/Down, ostatní controls a ne-ASCII se nevkládají.
-- Pevně 80×25, editace na řádku 5, horizontální scrolling; stav 7–8,
-  help 24, RAM-only varování 25. Viditelný kurzor během čekání.
-- Žádný redraw při timeoutu. Statický výstupní frame má 384 B.
-- Ctrl+Q (11) ihned ukončí aplikaci a zahodí text; 1C není náhradní Ctrl+Q.
-- Bind handle 0 → firmware device 0; uložit atributy, cfmakeraw,
-  VMIN=0/VTIME=1, TCSANOW. Interaktivní I/O pouze rosco_termios_read/write.
-- Kontrola částečných/nulových/chybových zápisů; cleanup i při chybách
-  zkusí kurzor, obnovu uložených atributů a unbind. Neukládá obrazovku.
-- Bez dynamické alokace, memmove, velkých automatických polí a souborového I/O.
+- Single line: at most 256 printable ASCII characters 20–7E, a 257 B array.
+- Explicit length/cursor/offset; NUL preserved. A full line rejects insertion
+  without changing the text, length or cursor and displays FULL.
+- Left/Right, Home/End, Backspace (both 08 and 7F) and forward Delete.
+- Enter, Tab, Up/Down, other controls and non-ASCII are not inserted.
+- Fixed 80×25, editing on row 5, horizontal scrolling; status on rows 7–8,
+  help on row 24, RAM-only warning on row 25. Visible cursor while waiting.
+- No redraw on timeout. The static output frame is 384 B.
+- Ctrl+Q (11) immediately exits the application and discards the text; 1C is not a substitute for Ctrl+Q.
+- Bind handle 0 → firmware device 0; save attributes, cfmakeraw,
+  VMIN=0/VTIME=1, TCSANOW. Interactive I/O only via rosco_termios_read/write.
+- Checking of partial/zero/error writes; cleanup, even on errors,
+  attempts the cursor, restoration of the saved attributes and unbind. It does not save the screen.
+- No dynamic allocation, memmove, large automatic arrays or file I/O.
 
-## Poslední build a hostitelské ověření
+## Last build and host verification (historical, M2.2-A)
 
-Provedeno před checkpointem; při ukládání checkpointu se nic nepřestavovalo:
+Performed before the checkpoint; nothing was rebuilt while saving the checkpoint:
 
 ```sh
 make -C code/software/kilo68k clean
 make -C code/software/kilo68k CPU=68010
 ```
 
-Oba příkazy skončily 0. m68k-elf-rosco GCC 13.3.1 (20240927), finální
-kompilace/linkování bez diagnostik. Přilinkovány existující knihovny,
-lokální EXTRA_LIBS = `-ltermios -lm` (__errno); knihovny se nepřestavují.
-První pokus zachytil nerozpoznaný fall-through komentář v Backspace větvi;
-opraven komentář bez změny logiky, následný čistý build prošel.
+Both commands exited with 0. m68k-elf-rosco GCC 13.3.1 (20240927), final
+compilation/linking without diagnostics. Existing libraries linked,
+local EXTRA_LIBS = `-ltermios -lm` (__errno); the libraries are not rebuilt.
+The first attempt caught an unrecognized fall-through comment in the Backspace branch;
+the comment was fixed without changing the logic, and the subsequent clean build passed.
 
-| Položka | Poslední velikost |
+| Item | Latest size |
 | --- | ---: |
 | `kilo68k.bin` | 6132 B |
-| `kilo68k.elf`, včetně debug informací | 48900 B |
+| `kilo68k.elf`, including debug information | 48900 B |
 | text | 6118 B |
 | data | 4 B |
 | BSS | 16412 B |
 
-`_end = 0x7810`. Velká část BSS je startup a libtermios. ELF bez nevyřešených
-symbolů, bez heap/FAT/memmove. BIN porovnán s ELF load segmenty: shoduje se.
-SHA-256 existujícího BIN:
+`_end = 0x7810`. A large part of BSS is startup and libtermios. ELF without unresolved
+symbols, without heap/FAT/memmove. BIN compared against the ELF load segments: it matches.
+SHA-256 of the existing BIN:
 `1f567bc9ff638705d0cc6fe7e7c605f4deb7c86af99abc35ee92f456a94e0535`.
-Build artefakty jsou na disku a ignorované; nesmazat je při obnovení relace.
+The build artefacts are on disk and ignored; do not delete them when resuming the session.
 
-Dočasný hostitelský harness `/tmp/kilo68k-review/check.c` s mock termios API
-testoval skutečné aplikační zdroje. **Po restartu nemusí /tmp existovat**;
-na harness ani jeho binárku nelze spoléhat jako na trvalé projektové soubory.
-Zaznamenaný výsledek před checkpointem:
+The temporary host harness `/tmp/kilo68k-review/check.c` with a mock termios API
+tested the actual application sources. **After a restart, /tmp may not exist**;
+neither the harness nor its binary can be relied on as permanent project files.
+Recorded result before the checkpoint:
 
-- Prošly všechny délky 0–256 a všechny pozice kurzoru pro vložení, Backspace
-  a Delete proti referenčnímu textu; včetně hranic 0, 1, 255, 256 a FULL.
-- Prošly kontroly NUL, délky/kurzoru/offsetu, scrollingu a výstupní pozice.
-- Prošly CSI/SS3, neúplné, neznámé, poškozené a dlouhé sekvence, opakované
-  ESC, timeouty, Ctrl+Q při zotavení a ignorování 1C/CR/Tab.
-- Prošly simulované chyby bind/getattr/setattr/read/write/restore/unbind,
-  částečné/nulové zápisy a absence redraw při timeoutu.
-- AddressSanitizer a UBSan bez nálezů. První běh nemohl dokončit
-  LeakSanitizer kvůli ptrace prostředí; opakovaný běh s
-  `ASAN_OPTIONS=detect_leaks=0` prošel. Nelze tvrdit, že LeakSanitizer prošel.
-- Statická revize nenašla blokující závadu. Tyto výsledky nejsou hardwarové
-  testy ani záruka správnosti na MC68010.
+- All lengths 0–256 and all cursor positions passed for insertion, Backspace
+  and Delete against a reference text; including the boundaries 0, 1, 255, 256 and FULL.
+- Checks of NUL, length/cursor/offset, scrolling and output position passed.
+- CSI/SS3, incomplete, unknown, malformed and long sequences, repeated
+  ESC, timeouts, Ctrl+Q during recovery and ignoring of 1C/CR/Tab passed.
+- Simulated bind/getattr/setattr/read/write/restore/unbind errors,
+  partial/zero writes and the absence of redraw on timeout passed.
+- AddressSanitizer and UBSan reported no findings. The first run could not complete
+  LeakSanitizer due to the ptrace environment; a repeated run with
+  `ASAN_OPTIONS=detect_leaks=0` passed. It cannot be claimed that LeakSanitizer passed.
+- Static review found no blocking defect. These results are not hardware
+  tests nor a guarantee of correctness on the MC68010.
 
-## Známá omezení terminálu
+## Known terminal limitations
 
-- Tera Term 5.6.1: uživatel v M2.1 při Ctrl+Q pozoroval 1C místo 11,
-  při českém i US Windows rozložení a flow control None. Přesná příčina
-  v terminálu nebo konfiguraci není známá; nepřipisovat konkrétní komponentě.
-  PuTTY Ctrl+Q fungovalo; odeslaný binární bajt 11 přes Tera Term také.
-  Pro první M2.2-A test používat PuTTY. Žádný workaround ani úprava libtermios.
-- Parser má 16 B za introducerem, jedno časované čtení na volání.
-  Po neúplné/poškozené/přerostlé CSI/SS3 zahazuje do finálního bajtu 40–7E
-  nebo nového ESC. Může proto spotřebovat první následující běžné písmeno
-  jako zakončení. ESC s prodlevou alespoň 0,1 s obnoví normální vstup.
-- Další ESC restartuje parser; Ctrl+Q má prioritu ve všech stavech.
-  Jiné ESC rodiny se zahazují do idle prodlevy; pozdější bajty jsou nový vstup.
-- Bez podpory modifikovaných kláves, Alt, UTF-8, OSC/DCS a bracketed paste.
-- VTIME závisí na běžícím firmware 100Hz časovači. Propustnost rychlého paste
-  a odezva na skutečné desce nebyly změřeny.
-- Obnovují se softwarové atributy po bind a viditelnost kurzoru, nikoli UART
-  konfigurace, Windows nastavení nebo původní obsah obrazovky. Při resetu,
-  výpadku napájení nebo poruše firmware I/O není cleanup garantován.
+- Tera Term 5.6.1: in M2.1 the user observed 1C instead of 11 on Ctrl+Q,
+  with both the Czech and US Windows layouts and flow control None. The exact cause
+  in the terminal or configuration is unknown; do not attribute it to a specific component.
+  PuTTY Ctrl+Q worked; a binary byte 11 sent via Tera Term also worked.
+  Use PuTTY for the first M2.2-A test. No workaround and no change to libtermios.
+- The parser has 16 B after the introducer, one timed read per call.
+  After an incomplete/malformed/oversized CSI/SS3 it discards up to a final byte 40–7E
+  or a new ESC. It may therefore consume the first following ordinary letter
+  as the terminator. An ESC with a delay of at least 0.1 s restores normal input.
+- Another ESC restarts the parser; Ctrl+Q has priority in all states.
+  Other ESC families are discarded until an idle delay; later bytes are new input.
+- No support for modified keys, Alt, UTF-8, OSC/DCS or bracketed paste.
+- VTIME depends on the running firmware 100Hz timer. Fast-paste throughput
+  and responsiveness on the real board have not been measured.
+- What is restored are the software attributes after bind and the cursor visibility, not the UART
+  configuration, Windows settings or the original screen contents. On reset,
+  power loss or a firmware I/O fault, cleanup is not guaranteed.
 
-## Git stav a omezení pro navazující relaci
+## Git state and constraints for the follow-up session (historical, 2026-11-12)
 
-Při zápisu checkpointu nejsou žádné modifikace sledovaných souborů ani staged
-změny. Nesledovaných je výše uvedených devět aplikačních souborů a nově
-`docs/KILO_DEVELOPMENT_CHECKPOINT.md`. Změny jsou **pouze lokální**, M2.2-A
-ani tento checkpoint nejsou commitnuté ani pushnuté. Ignorované artefakty
-zůstávají na disku. Před další prací znovu ověřit větev a `git status`;
-nepřepsat případné nové uživatelské změny.
+At the time of writing the checkpoint there are no modifications of tracked files and no staged
+changes. Untracked are the nine application files listed above and, newly,
+`docs/KILO_DEVELOPMENT_CHECKPOINT.md`. The changes are **local only**; neither M2.2-A
+nor this checkpoint is committed or pushed. Ignored artefacts
+remain on disk. Before further work, re-verify the branch and `git status`;
+do not overwrite any new user changes.
 
-- Bez výslovného schválení nestagovat, necommitovat, nepushovat, nemergovat,
-  neresetovat a nepřepisovat historii. Nikdy nepushovat do upstream repozitáře.
-- Neměnit M2.1, libtermios, firmware, stabilní knihovny nebo globální build
-  bez samostatného výslovného souhlasu; implementaci M2.2-A nyní zachovat.
-- Nemazat zdroje, zálohy ani generované soubory.
-- Neimplementovat více řádků, souborové operace, FAT zápisy, highlighting ani
-  hledání. HW Testy 01, 02-A, 02-B, 03, 04-A, 04-B, 04-C, 05-A, 05-B, 05-C1 a 05-C2
-  a dále 06-A, 06-B1, 06-B2, 06-C1, 06-C2, 07-A a 07-B jsou zaznamenány jako PASS;
-  čekat na další instrukce.
-- Hardwarové testy provádí uživatel. Neoznačovat neprovedené scénáře PASS.
+- Without explicit approval, do not stage, commit, push, merge,
+  reset or rewrite history. Never push to the upstream repository.
+- Do not change M2.1, libtermios, the firmware, stable libraries or the global build
+  without separate explicit consent; preserve the M2.2-A implementation for now.
+- Do not delete sources, backups or generated files.
+- Do not implement multiple lines, file operations, FAT writes, highlighting or
+  search. HW Tests 01, 02-A, 02-B, 03, 04-A, 04-B, 04-C, 05-A, 05-B, 05-C1 and 05-C2
+  and further 06-A, 06-B1, 06-B2, 06-C1, 06-C2, 07-A and 07-B are recorded as PASS;
+  wait for further instructions.
+- Hardware tests are performed by the user. Do not mark scenarios that were not performed as PASS.
 
-Dokument byl vytvořen jako jediná změna této checkpointové operace;
-`AGENTS.md`, původní kontext, aplikace i jejich artefakty zůstaly beze změny.
+This document was created as the only change of this checkpoint operation;
+`AGENTS.md`, the original context, the applications and their artefacts remained unchanged.

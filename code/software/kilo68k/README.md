@@ -1,214 +1,398 @@
+# Kilo68k M2.3 FINAL — RAM-only editor with a 128 KiB gap buffer (hardware-validated)
+
+**Status as of 2026-11-29: M2.3 FINAL.** The stage is functionally complete and
+validated on a real rosco_m68k with an MC68010 CPU (reference image KM23R3, see
+below). Detailed technical checkpoint:
+[docs/KILO_M23_FINAL_CHECKPOINT.md](../../../docs/KILO_M23_FINAL_CHECKPOINT.md).
+The sections under the heading "History of earlier stages" describe older models
+(64×256, LINE FULL, status `Row 001/001 Len …`) and are not the current state.
+
+## Purpose and scope
+
+A standalone MC68010 application derived from the Kilo editor (antirez), without
+curses. It edits one document **in RAM only** over a serial terminal (ANSI/VT100).
+**Open and Save are not implemented**: a document can be neither loaded from a
+file nor saved; Ctrl+Q exits immediately and discards the text. There is no
+search, no syntax highlighting, no heap and no file I/O.
+
+## Features and keys
+
+| Input | Bytes | Behaviour |
+| --- | --- | --- |
+| Printable ASCII | 0x20–0x7E | insert at the cursor |
+| Enter | CR (0x0D); LF is ignored | split the line |
+| Backspace | 0x08 or 0x7F | delete to the left; at the start of a line, join with the previous line |
+| Delete | CSI `3~` | delete to the right; at the end of a line, join with the next line |
+| Arrows | CSI/SS3 `A/B/C/D` | Up/Down without a preferred column (cx is clamped); Left/Right only within the line |
+| Home / End | CSI/SS3 `H/F`, CSI `1~`/`7~`, `4~`/`8~` | start / end of the current line |
+| Ctrl+Q | 0x11 | exit immediately; the text is discarded |
+
+Screen 80×25: rows 1–23 show the document (minimal vertical and horizontal
+viewport scrolling), row 24 is the status
+`Row cy+1/lines Col cx/length Used bytes/capacity | READY` or `| DOCUMENT FULL`,
+row 25 is the persistent warning `RAM ONLY - Ctrl-Q exits immediately and discards all text.`
+Lines longer than 80 characters are shown only within the visible column window.
+
+## Gap buffer and capacity
+
+- `EDITOR_CAPACITY` = **131072 B** of stored text including the `\n` separators;
+  an empty document = 0 B and 1 line; there is no other limit on the number or
+  length of lines.
+- The storage is the static array `document_text` in `.bss` (`main.c`), passed to
+  `editor_init(e, storage, capacity)`. `struct editor` holds the gap bounds, the
+  line count, the cursor (cy, cx), a cache of the current line's start and length,
+  `rowoff/coloff` and the offset of the first visible line.
+- The gap moves only on edits, not on cursor movement.
+- A full document rejects a character and Enter atomically: only the
+  `DOCUMENT FULL` indication changes (a redraw happens only when it changes);
+  deletion and movement keep working and freed space can be reused.
+- API for a future Open/Save: `editor_load`, `editor_read`, `editor_length`,
+  `editor_goto`; `editor_check` is an O(n) consistency check for tests.
+
+## Input, RX servicing and libtermios 1.0
+
+The application uses **libtermios 1.0** (`code/software/libs/src/termios/`,
+unchanged): raw mode, VMIN/VTIME, reads and writes through `rosco_termios_*`.
+The firmware reads the DUART by polling (no RX interrupt). The editor processes
+input in batches of at most 64 bytes; after a batch with a change, the whole frame
+(≤ 2264 B) is assembled in memory and sent. Bytes received meanwhile are stored in
+a 512 B software FIFO (`terminal_service_rx`, at most 16 reads per service); while
+the frame is being sent, RX is serviced after every byte. A FIFO overflow is fatal:
+the application exits with `Kilo68k: error; RAM text discarded`. No flow control
+is used.
+
+RX servicing fixes from the M2.3 hardware validation:
+- **RXFIX1** — RX servicing while scanning lines (`find_eol`/`find_bol`, every 16 B)
+  and before the top viewport line advances (`update_offsets`).
+- **RXFIX2** — RX servicing while moving the gap (`move_gap`), every 16 B in both
+  directions (previously every 1024 B).
+- **RXFIX3** — status-line number conversion without library division
+  (subtracting powers of ten) and additional RX services while the frame is
+  assembled: in the middle of the status line, after the prefix of each document
+  row and after the end of the line is found.
+The cause of the original losses (DUART overrun during longer stretches without
+RX servicing) is a hypothesis; the timing was not measured on the board. The fixes
+are empirically effective for the tested load patterns.
+
+## Build and run
+
+From the repository root (m68k-elf-rosco GCC 13.3.1 cross-toolchain, vasm).
+The libraries are built and installed into the ignored `code/software/libs/build/`
+first:
+
+```sh
+make -C code/software/libs all install
+make -C code/software/kilo68k
+```
+
+In a fresh checkout these commands produce the Clean Source Build image (see
+"Build reproducibility" below), not the hardware-validated KM23R3. A library
+build directory left over from earlier builds may contain stale archives.
+
+The Makefile forces CPU/ARCH/TUNE 68010 and uses the local startup
+`kilo_start.asm` (relocation from load address 0x40000 to run address 0x2000,
+a 32 KiB stack reserve checked before the first RAM write) and the libraries
+`-ltermios -lm`. The output `kilo68k.bin` is copied to the SD card and started
+from the firmware SD menu. Diagnostic variants (`KILO_RX_DIAGNOSTICS`, D07) are
+selected through `EXTRA_CFLAGS` and are not part of the reference image.
+
+Host tests (native compilation of the production sources with a mock termios):
+
+```sh
+make -C code/software/kilo68k/tests test sanitize
+make -C code/software/kilo68k/tests test-diagnostics sanitize-diagnostics
+make -C code/software/kilo68k/tests test-rxfix3 sanitize-rxfix3
+```
+
+## Tested configuration
+
+rosco_m68k, MC68010 @ 10 MHz, 5 MiB RAM (the image is also designed for 1 MiB,
+not tested there); Windows host, serial line 38400 baud 8N1 without flow control,
+Tera Term terminal (DELETE and Ctrl+Q set as in PuTTY, local echo off).
+
+## M2.3 validation
+
+Reference image **KM23R3.BIN**: 9736 B, SHA-256
+`3a39f5a5384ca63d81bb3ec2466e9883a9db28dbcd54b0fcaa7269e82ef12389`, CRC-32
+`0xF554075B`; two independent builds against the library directory installed in
+the development working tree were byte-identical.
+
+- Offline: RXFIX3 **143/143 PASS** (host tests normal and with ASan/UBSan,
+  diagnostic variants, the white-box `test_rxfix3`, SYNCFIX2 sender tests);
+  frames byte-identical to the previous image in 21 276 renders.
+- Hardware: KM23R3 **12/12 HW PASS VERIFIED** (cumulative load H3-C1–C10,
+  DIAG1 Stage 1, capacity test CAP128): 158588 TX bytes, 5658 write calls,
+  3257 independently verified frames, **zero detected data losses**.
+- CAP128: exactly **131072 B** reached, all 2048 rows shown during filling,
+  4× `DOCUMENT FULL` on rejection, gap moves of 131072 and 65472 B.
+  Content verification is based on screens and a host model; it is not a direct
+  read of the whole board RAM.
+
+### Build reproducibility
+
+Two builds are distinguished; details in
+[docs/KILO_M23_FINAL_CHECKPOINT.md](../../../docs/KILO_M23_FINAL_CHECKPOINT.md).
+
+| | Clean Source Build | Historical Reference Reproduction |
+| --- | --- | --- |
+| Inputs | committed sources; all libraries built from them in a fresh tree | the same, except that the archived historical `libm.a` replaces the freshly built one |
+| Image | 9736 B, SHA-256 `c92fc8dc6b257ff7d7844c4559dc31c70bd2061088510073b85446e1ca44f1bc`, CRC-32 `0xCF2C576F` | **KM23R3.BIN**, 9736 B, SHA-256 `3a39f5a5384ca63d81bb3ec2466e9883a9db28dbcd54b0fcaa7269e82ef12389`, CRC-32 `0xF554075B` |
+| Reproduction | reproduced in independent isolated builds | byte-identical to the archived KM23R3 |
+| Hardware | **not tested on physical hardware** | **hardware-validated**: 12/12 runs passed |
+
+The historical `libm.a` (1928814 B, SHA-256
+`61a037e79359bd492ed2677566c49decf7cf015592517ba50fc9caea89f48acb`) is an archived
+reproduction input, not a normal project dependency, and is not stored in Git.
+Before commit `c4a6745`, the libm source list in
+`code/software/libs/src/libm/include.mk` was `find . -name "*.c"`, so the archive
+installed at that time also contained objects of other libraries; the linker takes
+`memcpy` and `__kinit` from those copies, which moves a few library routines.
+The two images differ in 335 bytes; the application code is byte-identical at the
+same addresses. The SHA-256 of this `libm.a` was not recorded when KM23R3 was
+built; its identity is supported by an independently archived copy and by the
+byte-exact reproduction of KM23R3. The clean image is equivalent at instruction
+level after address normalisation, but its functional equivalence has not been
+demonstrated on hardware.
+
+## Known limitations
+
+- RAM only: no Open/Save, Ctrl+Q discards the text.
+- No flow control: sustained input faster than redrawing (roughly 100 B/s with a
+  full screen, host-side measurement) fills the FIFO; an overflow is fatal.
+  The observed transfer rate is not the editor's maximum throughput; neither the
+  maximum throughput nor a direct DUART overrun has been measured.
+- Large gap moves take seconds (measured on the host: 131072 B ≈ 5.2 s until the
+  frame is shown); input is buffered in the FIFO meanwhile.
+- Navigation without PgUp/PgDn and without jumping to the start/end of the document.
+- The document content cannot be checked with a checksum inside the editor.
+
+---
+
+# History of earlier stages
+
+The following sections preserve the records of earlier stages (M2.2 and
+before) with unchanged content; they do not describe the current state.
+
+## M2.3 startup (2026-11-23, historical)
+
+Startup: local `kilo_start.asm` (SP = min(0x414, 0x000) switched before
+relocation, 32 KiB stack reserve). Test A `KSTART.BIN` (SHA-256
+`61c58655…4183`, 8732 B): **PASS according to the operator** — start, multiline input,
+Ctrl-Q, warm boot, return to the SD menu. Backspace, the arrow keys and the loader CRC line
+were not separately documented in the log. Test B (no SD boot) not performed / cannot be
+performed: `upload` and `/` in the menu immediately perform a warm boot into the Kermit receiver.
+
 # Kilo68k M2.2-B1 — F3-I1 hardware-validated
 
-**F3-I1: hardware-validated, 12/12 scénářů PASS na skutečném rosco_m68k
-MC68010**, potvrzeno uživatelem 2026-11-13. Celý milník M2.2-B1 tím není
-automaticky označen za uzavřený.
+**F3-I1: hardware-validated, 12/12 scenarios PASS on a real rosco_m68k
+MC68010**, confirmed by the user on 2026-11-13. This does not automatically
+mark the entire M2.2-B1 milestone as closed.
 
-F3 obsluhuje RX také při sestavování ANSI rámce, nadále používá F1 FIFO
-512 B a bounded pumpu nejvýše 16 čtení. D2 diagnostika zůstává pod
-`KILO_RX_DIAGNOSTICS`; Ctrl+R resetuje, Ctrl+T zmrazí report, Ctrl+Q ukončí.
+F3 also services RX while the ANSI frame is being assembled, and continues to use the F1 FIFO
+of 512 B and a bounded pump of at most 16 reads. D2 diagnostics remain under
+`KILO_RX_DIAGNOSTICS`; Ctrl+R resets, Ctrl+T freezes the report, Ctrl+Q exits.
 
-Potvrzené scénáře: Python 2 ms, Python 1 ms a jeho opakování (vše 100/100),
-rychlý Paste v Tera Term i PuTTY (oba 100/100), autorepeat dolů i nahoru
-10 s, Backspace/DELETE s výsledkem `AC`, editace uprostřed s výsledkem
-`ABCDXE`, víceřádková editace, scrolling přes 23řádkovou hranici a vizuální
-integrita 100 znaků s očekávanou diagnostikou. Podrobný inventář je v
+Confirmed scenarios: Python 2 ms, Python 1 ms and its repetition (all 100/100),
+fast Paste in Tera Term and PuTTY (both 100/100), 10 s of autorepeat down and
+up, Backspace/DELETE with the result `AC`, mid-line editing with the result
+`ABCDXE`, multiline editing, scrolling across the 23-row boundary, and visual
+integrity of 100 characters with the expected diagnostics. The detailed inventory is in
 [docs/KILO_F3_CHECKPOINT.md](../../../docs/KILO_F3_CHECKPOINT.md).
 
-Před F3: PuTTY Paste 59/100 a Python 1 ms dvakrát 96/100. Po F3 nebyla v
-provedených scénářích pozorována ztráta znaků. **UART overrun nebyl přímo
-změřen; F3 nezaručuje bezchybný přenos při libovolném zatížení.** Testy nejsou
-formálním důkazem paměťové bezpečnosti. Tera Term je nyní preferovaný;
-DELETE a Ctrl+Q jsou nakonfigurovány na stejné kódy jako v PuTTY.
-Host testy, ASan/UBSan a buildy již dříve prošly; tato aktualizace je pouze
-dokumentační, nic se znovu nesestavovalo ani netestovalo. Další krok čeká na
-výslovné instrukce; F2 se nezahajuje.
+Before F3: PuTTY Paste 59/100 and Python 1 ms twice 96/100. After F3, no
+character loss was observed in the scenarios performed. **UART overrun was not directly
+measured; F3 does not guarantee error-free transfer under arbitrary load.** The tests are not
+a formal proof of memory safety. Tera Term is now preferred;
+DELETE and Ctrl+Q are configured to the same codes as in PuTTY.
+Host tests, ASan/UBSan and builds passed earlier; this update is
+documentation-only, nothing was rebuilt or retested. The next step awaits
+explicit instructions; F2 is not being started.
 
-Níže jsou zachovány i historické buildy a výsledky předchozích etap.
-Aktuální velikosti F3 jsou v checkpointu: běžný BIN 7988 B, diagnostický
+Historical builds and results of earlier stages are also preserved below.
+The current F3 sizes are in the checkpoint: regular BIN 7988 B, diagnostic
 `kilo68k-rxdiag.bin` 10416 B.
-Renderer zobrazuje dokumentový viewport 23×80, status na řádku 24 a trvalé
-RAM-only varování na řádku 25. První zobrazení i další refreshe používají
-stejný layout; preview titulek a hlášky byly odstraněny.
-B1.1 a B1.2 zůstávají zachovány: editační sémantika se nemění.
-Výsledky 18/18 níže patří
-výhradně předchozí baseline M2.2-A, commit `e2e8db67c6a7da6b66b0be1a8cf51d175189409c`.
+The renderer displays a 23×80 document viewport, the status on row 24 and a persistent
+RAM-only warning on row 25. The first display and subsequent refreshes use
+the same layout; the preview title and messages have been removed.
+B1.1 and B1.2 remain preserved: the editing semantics do not change.
+The 18/18 results below belong
+exclusively to the earlier M2.2-A baseline, commit `e2e8db67c6a7da6b66b0be1a8cf51d175189409c`.
 
-Samostatná aplikace pro MC68010. Koncept řádku, kurzoru a ANSI vykreslování
-vychází z antirez Kilo; terminálové rozhraní z ověřeného prototypu M2.1.
+A standalone application for the MC68010. The concept of lines, the cursor and ANSI rendering
+is derived from antirez Kilo; the terminal interface from the validated M2.1 prototype.
 Upstream reference: `~/rosco/kilo-upstream`, commit
-`323d93b29bd89a2cb446de90c4ed4fea1764176e`. BSD 2-Clause copyright,
-podmínky a disclaimer jsou zachovány v LICENSE; přikládejte jej i k binární
-distribuci. Původní checkout ani prototyp M2.1 se nemění.
+`323d93b29bd89a2cb446de90c4ed4fea1764176e`. The BSD 2-Clause copyright,
+conditions and disclaimer are preserved in LICENSE; include it with any binary
+distribution as well. Neither the original checkout nor the M2.1 prototype is modified.
 
-## Funkčnost a struktura
+## Functionality and structure
 
-- Pevné pole 64 řádků, každý nejvýše 256 tisknutelných ASCII znaků (0x20–0x7E).
-  Každé znakové pole má 257 bajtů; explicitní uint16_t délka nezahrnuje NUL.
-  Inicializace vytvoří jeden prázdný řádek a vynuluje délky a první bajty
-  všech slotů, nikoli jejich nevyužitý obsah. Dokument nikdy nemá nula řádků.
-- Enter rozdělí aktuální řádek v cx: vlevo původní řádek, vpravo nový řádek,
-  cy se zvýší a cx přejde na nulu. Následující řádky se posouvají odzadu.
-  Při 64 řádcích se Enter odmítne atomicky s hláškou DOCUMENT FULL.
-- Left/Right, Home/End, Backspace (BS i DEL) a dopředný Delete.
-  Platí pouze uvnitř aktuálního řádku. Na hranicích jsou Left/Right/BS/Delete
-  no-op: žádné spojování a žádné přechody Left/Right mezi řádky. Tab, jiné
-  řídicí znaky a ne-ASCII bajty se nevkládají.
-- Up/Down mění cy o jeden v mezích dokumentu a nastaví
-  `cx = min(původní cx, délka cílového řádku)`. Preferovaný sloupec se
-  neuchovává. Na prázdném řádku je cx=0. Up na prvním a Down na posledním
-  řádku jsou no-op bez změny dokumentu, kurzoru, offsetů, diagnostiky i redraw.
-- Pevná obrazovka 80×25. Fyzické řádky 1–23 obsahují dokumentové řádky
-  rowoff až rowoff+22. Řádky za koncem dokumentu jsou prázdné.
-  Status na řádku 24 má formát
-  `Row 001/001 Len 000/256 Col 000 Off 000,000 | READY`, kde Off je rowoff,coloff.
-  Diagnostika je READY, LINE FULL nebo DOCUMENT FULL. Status se nezkracuje.
-  Řádek 25 obsahuje `RAM ONLY - Ctrl-Q exits immediately and discards all text.`
-  (58 znaků). Každý fyzický řádek je před výpisem celý vymazán.
-- Horizontální offset platí pro všechny viditelné řádky. Při length <= coloff
-  se nevypisuje nic a nevytváří se ukazatel text+coloff; jinak se vypíše
-  nejvýše 80 znaků. Kurzoru odpovídá fyzická pozice
-  `(cy-rowoff+1, cx-coloff+1)`, kontrolovaná na rozsah 1–23 a 1–80.
-  Kurzor je skrytý během refresh a viditelný po jeho dokončení.
-- Plný buffer odmítne vložení beze změny textu, délky a kurzoru. První
-  odmítnutí zobrazí LINE FULL; opakované stejné odmítnutí již nepřekresluje.
-  Odmítnutí mění pouze diagnostiku; dokument, kurzor i offsety zachová.
-  Úspěšná změna nebo pohyb obnoví READY; no-op diagnostiku nemění.
-- Ctrl+Q (`0x11`) ihned ukončí aplikaci a zahodí text. Žádné ukládání,
-  hledání, highlighting, heap ani FAT/MicroSD operace.
-- `main.c`: statický dokument, smyčka a jediná cleanup cesta.
-  `editor.c/.h`: bajtové posuny, invarianty, viewport a statický frame 4096 B.
-  `terminal.c/.h`: životní cyklus libtermios, parser a kontrolované zápisy.
+- A fixed array of 64 lines, each at most 256 printable ASCII characters (0x20–0x7E).
+  Each character array has 257 bytes; the explicit uint16_t length does not include the NUL.
+  Initialization creates one empty line and zeroes the lengths and first bytes
+  of all slots, but not their unused contents. The document never has zero lines.
+- Enter splits the current line at cx: the original line on the left, a new line on the right,
+  cy is incremented and cx goes to zero. The following lines are shifted from the end.
+  With 64 lines, Enter is rejected atomically with the message DOCUMENT FULL.
+- Left/Right, Home/End, Backspace (both BS and DEL) and forward Delete.
+  They apply only within the current line. At the boundaries, Left/Right/BS/Delete are
+  no-ops: no joining and no Left/Right transitions between lines. Tab, other
+  control characters and non-ASCII bytes are not inserted.
+- Up/Down change cy by one within the document bounds and set
+  `cx = min(original cx, target line length)`. The preferred column is
+  not retained. On an empty line, cx=0. Up on the first line and Down on the last
+  line are no-ops with no change to the document, cursor, offsets, diagnostics or redraw.
+- Fixed 80×25 screen. Physical rows 1–23 contain document lines
+  rowoff through rowoff+22. Rows past the end of the document are empty.
+  The status on row 24 has the format
+  `Row 001/001 Len 000/256 Col 000 Off 000,000 | READY`, where Off is rowoff,coloff.
+  The diagnostic is READY, LINE FULL or DOCUMENT FULL. The status is not truncated.
+  Row 25 contains `RAM ONLY - Ctrl-Q exits immediately and discards all text.`
+  (58 characters). Each physical row is cleared entirely before output.
+- The horizontal offset applies to all visible lines. When length <= coloff,
+  nothing is output and no text+coloff pointer is created; otherwise
+  at most 80 characters are output. The cursor corresponds to the physical position
+  `(cy-rowoff+1, cx-coloff+1)`, checked against the ranges 1–23 and 1–80.
+  The cursor is hidden during a refresh and visible after it completes.
+- A full buffer rejects an insertion without changing the text, length or cursor. The first
+  rejection displays LINE FULL; a repeated identical rejection no longer redraws.
+  A rejection changes only the diagnostic; it preserves the document, cursor and offsets.
+  A successful change or movement restores READY; a no-op does not change the diagnostic.
+- Ctrl+Q (`0x11`) immediately exits the application and discards the text. No saving,
+  searching, highlighting, heap or FAT/MicroSD operations.
+- `main.c`: static document, loop and a single cleanup path.
+  `editor.c/.h`: byte shifts, invariants, viewport and a static 4096 B frame.
+  `terminal.c/.h`: libtermios lifecycle, parser and checked writes.
 
-Invarianty: `1 <= row_count <= 64`, `cy < row_count`,
+Invariants: `1 <= row_count <= 64`, `cy < row_count`,
 `cx <= rows[cy].length <= 256`, `rows[i].text[rows[i].length] == '\0'`
-pro každý aktivní řádek; ukládá se pouze tisknutelné ASCII.
+for every active line; only printable ASCII is stored.
 `coloff <= cx`, `cx - coloff < 80`, `rowoff <= cy`, `cy - rowoff < 23`.
-Vložení posouvá bajty
-odzadu včetně NUL; mazání dopředu včetně NUL. Žádná závislost na memmove
-ani přetypování znakových adres na word/long. Výstupní frame se nejprve
-celý sestaví s kontrolou kapacity; potom se odešle. Žádná velká lokální pole.
+Insertion shifts bytes
+from the end, including the NUL; deletion shifts forward, including the NUL. No dependency on memmove
+and no casting of character addresses to word/long. The output frame is first
+assembled entirely with capacity checks; it is then sent. No large local arrays.
 
-## Terminál a parser
+## Terminal and parser
 
 `rosco_termios_bind(0, 0)`, tcgetattr, cfmakeraw, VMIN=0, VTIME=1,
-tcsetattr(TCSANOW). Interaktivní I/O výhradně přes rosco_termios_read/write.
-Každé volání parseru čte nejvýše jeden bajt s timeoutem přibližně 0,1 s
-(vyžaduje běžící firmware 100Hz časovač). Timeout není znak a nezpůsobuje
-redraw. Kontrolují se i částečné, nulové a chybové zápisy.
+tcsetattr(TCSANOW). Interactive I/O exclusively via rosco_termios_read/write.
+Each parser call reads at most one byte with a timeout of approximately 0.1 s
+(requires the firmware 100Hz timer to be running). A timeout is not a character and does not cause
+a redraw. Partial, zero-length and failed writes are also checked.
 
-**Enter:** uživatel pozoroval v PuTTY bajt CR (`0x0D`) existující M2.1
-hardwarovou diagnostikou. B1.1 mapuje CR na KEY_ENTER pouze ve stavu INPUT;
-LF (`0x0A`) ignoruje. CRLF tedy znamená jeden split, i s timeoutem mezi bajty.
-Samostatné LF nemá efekt. CR uvnitř neúplné/zahazované ESC sekvence není Enter.
+**Enter:** the user observed the CR byte (`0x0D`) in PuTTY using the existing M2.1
+hardware diagnostics. B1.1 maps CR to KEY_ENTER only in the INPUT state;
+LF (`0x0A`) is ignored. CRLF therefore means a single split, even with a timeout between the bytes.
+A standalone LF has no effect. A CR inside an incomplete/discarded ESC sequence is not Enter.
 
-Podporované sekvence: CSI/SS3 `A/B/C/D/H/F` (Up/Down/Right/Left/Home/End);
+Supported sequences: CSI/SS3 `A/B/C/D/H/F` (Up/Down/Right/Left/Home/End);
 CSI `1~/7~` Home, `4~/8~` End, `3~` Delete.
-Samostatný Escape nic nemění. Další ESC restartuje parser; Ctrl+Q má
-přednost ve všech stavech. `0x1C` se za Ctrl+Q nepovažuje.
+A standalone Escape changes nothing. A further ESC restarts the parser; Ctrl+Q takes
+precedence in all states. `0x1C` is not treated as Ctrl+Q.
 
-Sekvenční buffer je omezený na 16 bajtů za introducerem. Neznámá dokončená
-CSI/SS3 se zahodí. Po překročení limitu, neplatném bajtu nebo timeoutu
-rozpracované CSI/SS3 se ignoruje pokračování až do prvního finálního bajtu
-0x40–0x7E nebo nového ESC; timeouty stále vracejí řízení hlavní smyčce.
-Tím se zbytky sekvence nevkládají do dokumentu. Cena tohoto konzervativního
-chování: po neúplné sekvenci může být první běžné písmeno spotřebováno jako
-její zakončení. Stisk samostatného ESC a vyčkání alespoň 0,1 s obnoví běžný
-vstup. Jiné ESC rodiny se ignorují do první prodlevy bez dat nebo nového ESC.
-Po této prodlevě už další bajty tvoří nový vstup, nikoli pokračování staré
-rodiny. Modifikované klávesy, Alt, OSC/DCS a bracketed paste nejsou podporovány.
+The sequence buffer is limited to 16 bytes after the introducer. An unknown completed
+CSI/SS3 is discarded. After the limit is exceeded, after an invalid byte, or after a timeout
+in an in-progress CSI/SS3, the continuation is ignored up to the first final byte
+0x40–0x7E or a new ESC; timeouts still return control to the main loop.
+This prevents sequence remnants from being inserted into the document. The cost of this conservative
+behavior: after an incomplete sequence, the first ordinary letter may be consumed as
+its terminator. Pressing a standalone ESC and waiting at least 0.1 s restores normal
+input. Other ESC families are ignored until the first idle gap with no data or a new ESC.
+After this gap, further bytes form new input, not a continuation of the old
+family. Modified keys, Alt, OSC/DCS and bracketed paste are not supported.
 
-Cleanup zkusí zobrazit kurzor, obnovit uložené atributy, vypsat závěrečný
-stav a uvolnit handle, i když předchozí operace selhala. Při selhání bind
-není přes toto rozhraní kam vypsat chybu. Při selhání tcgetattr se neobnovuje
-neinicializovaná struktura. Atributy jsou softwarové hodnoty po bind;
-UART a Windows terminál se nekonfigurují. Obsah obrazovky se neobnovuje.
-Při resetu, výpadku napájení nebo poruše firmware I/O nelze úklid zaručit.
-Firmware startup návratový kód kmain ignoruje.
+Cleanup attempts to show the cursor, restore the saved attributes, output the final
+status and release the handle, even if a previous operation failed. If bind fails,
+there is nowhere to output an error through this interface. If tcgetattr fails, the
+uninitialized structure is not restored. The attributes are software values after bind;
+the UART and the Windows terminal are not configured. The screen contents are not restored.
+Cleanup cannot be guaranteed on reset, power loss or a firmware I/O failure.
+The firmware startup ignores the return code of kmain.
 
-**Aktuální konfigurace (2026-11-13):** preferován Tera Term;
-DELETE a Ctrl+Q nastaveny na stejné kódy jako v PuTTY. Následující odlišnosti
-jsou historická pozorování, jejich původní příčina nebyla potvrzena.
+**Current configuration (2026-11-13):** Tera Term preferred;
+DELETE and Ctrl+Q set to the same codes as in PuTTY. The following differences
+are historical observations; their root cause was not confirmed.
 
-**Historicky, Tera Term 5.6.1:** v M2.1 uživatel pozoroval při Ctrl+Q hodnotu `0x1C`
-místo `0x11`, s českým i US rozložením a flow control None. Přesná příčina
-nebyla zjištěna. PuTTY odesílá funkční Ctrl+Q; přes Tera Term fungovalo
-odeslání binárního souboru s jediným bajtem `0x11`. Pro validaci Ctrl+Q
-bylo tehdy doporučeno PuTTY. V aplikaci ani libtermios není obcházející úprava.
-Při HW Testu 02 se Delete v Tera Termu chovalo jako Backspace; přesné
-odeslané bajty nebyly zachyceny. Původní příčina rozdílů nebyla určena;
-není potvrzena chyba editoru ani konkrétní příčina na straně terminálu.
+**Historically, Tera Term 5.6.1:** in M2.1 the user observed the value `0x1C` for Ctrl+Q
+instead of `0x11`, with both the Czech and the US layout and flow control None. The exact cause
+was not determined. PuTTY sends a working Ctrl+Q; via Tera Term, sending
+a binary file containing the single byte `0x11` worked. For Ctrl+Q validation,
+PuTTY was recommended at that time. There is no workaround in the application or in libtermios.
+During HW Test 02, Delete in Tera Term behaved like Backspace; the exact
+bytes sent were not captured. The root cause of the differences was not determined;
+neither an editor bug nor a specific cause on the terminal side is confirmed.
 
-## Build a paměť
+## Build and memory
 
-Z kořene repozitáře:
+From the repository root:
 
 ```sh
 make -C code/software/kilo68k clean
 make -C code/software/kilo68k CPU=68010
 ```
 
-Lokální Makefile vynucuje CPU/ARCH/TUNE 68010 a používá existující software.mk,
-sériový startup a instalované knihovny; `-ltermios -lm` kvůli __errno.
-Knihovny se nepřestavují. Jejich původní kompilační nastavení tento build
-samostatně neověřuje. Výstup pro nahrání je `kilo68k.bin`.
+The local Makefile enforces CPU/ARCH/TUNE 68010 and uses the existing software.mk,
+serial startup and installed libraries; `-ltermios -lm` because of __errno.
+The libraries are not rebuilt. This build does not independently verify their original
+compilation settings. The output for uploading is `kilo68k.bin`.
 
-Uživatel potvrdil fyzické konfigurace 1 MB a 5 MB; aktuální testovací deska
-MC68010 má **5 MB**. Aplikace další RAM nevyužívá. Použitý linkerový skript
-umisťuje program do základní 1MB oblasti, nikoli automaticky do celých 5 MB.
-Load adresa je 0x40000, run adresa 0x2000; startup nastavuje stack podle
-firmware SDB_MEMSIZE. Symbol _STACK_SIZE ve skriptu není sám o sobě kontrolou
-kolize stacku. Bez libheap se neaktivuje jeho 32KiB rezerva. Budoucí dostupná
-paměť musí být určena z firmware reportu, mapy, potřeb startupu a stacku,
-nikoli jen z fyzické kapacity. Statická velikost tohoto prototypu umožňuje
-zachovat praktickou kompatibilitu s 1 MB; na této konfiguraci nebyl testován.
-Sdílený kontextový dokument se v této etapě neupravuje.
+The user confirmed physical configurations of 1 MB and 5 MB; the current MC68010 test board
+has **5 MB**. The application does not use the additional RAM. The linker script used
+places the program in the base 1MB region, not automatically across the full 5 MB.
+The load address is 0x40000, the run address 0x2000; the startup sets the stack according to
+the firmware SDB_MEMSIZE. The _STACK_SIZE symbol in the script is not by itself a check for
+stack collision. Without libheap, its 32KiB reserve is not activated. Future available
+memory must be determined from the firmware report, the map, and the needs of the startup and stack,
+not merely from the physical capacity. The static size of this prototype makes it possible to
+retain practical compatibility with 1 MB; it was not tested in that configuration.
+The shared context document is not modified in this stage.
 
-## Logika viewportu B1.2
+## B1.2 viewport logic
 
-Po úspěšné editaci nebo skutečném pohybu: při cy < rowoff nastav rowoff=cy,
-jinak při cy-rowoff >= 23 nastav rowoff=cy-22. Při cx < coloff nastav
-coloff=cx, jinak při cx-coloff >= 80 nastav coloff=cx-79. V ostatních
-případech offsety neměň. Porovnání používají unsigned výpočet a odečtení
-offsetu probíhá až po ošetření opačného pořadí souřadnic. Odmítnutí Enter
-při 64 řádcích nadále mění pouze diagnostiku; no-op nemění ani diagnostiku.
-Plný renderer nyní mapuje rowoff na fyzický řádek 1; na všechny viditelné
-řádky aplikuje stejný coloff. Dřívější preview pouze rows[cy] již není aktivní.
+After a successful edit or an actual movement: if cy < rowoff, set rowoff=cy,
+otherwise if cy-rowoff >= 23, set rowoff=cy-22. If cx < coloff, set
+coloff=cx, otherwise if cx-coloff >= 80, set coloff=cx-79. In all other
+cases, do not change the offsets. Comparisons use unsigned arithmetic, and subtraction
+of the offset takes place only after the reverse ordering of the coordinates has been handled. Rejection of Enter
+with 64 lines still changes only the diagnostic; a no-op does not even change the diagnostic.
+The full renderer now maps rowoff to physical row 1; it applies the same coloff to all visible
+lines. The earlier rows[cy]-only preview is no longer active.
 
-## ANSI frame a jeho horní mez B1.3a
+## ANSI frame and its upper bound B1.3a
 
-Použité sekvence: CUP, ESC[2K, ESC[0m, ESC[?25l a ESC[?25h.
-Renderer nepotřebuje ESC[2J: každý refresh vymaže všech 25 řádků.
-Nevysílá CR/LF, barvy, padding ani uživatelsky neomezené zprávy.
-CUP(r,c) má délku `4 + digits(r) + digits(c)` bajtů. Souřadnice mají
-jednu nebo dvě číslice; statusová čísla mají přesně tři číslice.
+Sequences used: CUP, ESC[2K, ESC[0m, ESC[?25l and ESC[?25h.
+The renderer does not need ESC[2J: every refresh clears all 25 rows.
+It does not emit CR/LF, colors, padding or user-unbounded messages.
+CUP(r,c) has a length of `4 + digits(r) + digits(c)` bytes. Coordinates have
+one or two digits; status numbers have exactly three digits.
 
-| Součást | Maximální délka v bajtech |
+| Component | Maximum length in bytes |
 | --- | ---: |
-| Reset atributů + skrytí kurzoru | 10 |
-| CUP(s,1) pro s=1..23: 23×5 + 9 + 14×2 | 152 |
-| Vymazání 23 řádků: 23×4 | 92 |
-| Viditelný text: nejvýše 23×80 | 1840 |
-| Status: CUP(24,1) + clear + nejvýše 59 znaků | 70 |
-| Varování: CUP(25,1) + clear + 58 znaků | 69 |
-| Závěrečný CUP (nejvýše 8 B) + zobrazení kurzoru | 14 |
-| **Celkem** | **2247** |
+| Attribute reset + cursor hide | 10 |
+| CUP(s,1) for s=1..23: 23×5 + 9 + 14×2 | 152 |
+| Clearing 23 rows: 23×4 | 92 |
+| Visible text: at most 23×80 | 1840 |
+| Status: CUP(24,1) + clear + at most 59 characters | 70 |
+| Warning: CUP(25,1) + clear + 58 characters | 69 |
+| Final CUP (at most 8 B) + cursor show | 14 |
+| **Total** | **2247** |
 
-Tato mez zahrnuje první i následný frame. Je menší než původní konzervativní
-audit 2327 B. Rezerva 4096−2247 = 1849 B. Každý append má kontrolu kapacity;
-před odesláním se navíc kontroluje dokázaná mez. Nic se tiše nezkracuje.
-Celý frame se sestaví před terminal_write; chyba přípravy neodešle jeho část.
-Viditelné řádky se kontrolují na délku/NUL a odesílané znaky na tisknutelné ASCII.
+This bound covers both the first and subsequent frames. It is smaller than the original conservative
+audit of 2327 B. Margin 4096−2247 = 1849 B. Every append has a capacity check;
+before sending, the proven bound is additionally checked. Nothing is silently truncated.
+The entire frame is assembled before terminal_write; a preparation error does not send any part of it.
+Visible lines are checked for length/NUL and the characters sent for printable ASCII.
 
-Po znaku ve sloupci 80 následuje absolutní CUP, které má zrušit pending
-auto-wrap. Do buňky 25:80 se nikdy nepíše text. Reálné chování tohoto
-VT režimu je pokryto výše uvedenými HW scénáři v jejich rozsahu; nejde o
-záruku pro všechny terminály a režimy. Jeden write není
-atomická změna obrazovky ani záruka fyzického TX dokončení.
+A character in column 80 is followed by an absolute CUP, which is intended to cancel the pending
+auto-wrap. No text is ever written to cell 25:80. The real behavior of this
+VT mode is covered by the HW scenarios listed above, within their scope; it is not
+a guarantee for all terminals and modes. A single write is not
+an atomic screen change nor a guarantee of physical TX completion.
 
-## Historický build a hostitelské ověření B1.3a
+## Historical build and host verification of B1.3a
 
-Prošly všechny příkazy s kódem 0:
+All commands passed with exit code 0:
 
 ```sh
 make -C code/software/kilo68k/tests test
@@ -216,46 +400,46 @@ ASAN_OPTIONS=detect_leaks=0 make -C code/software/kilo68k/tests sanitize
 make -C code/software/kilo68k CPU=68010
 ```
 
-Native testy kompilují produkční editor.c, terminal.c a main.c s mock
-libtermios a samostatným testovacím ANSI interpretem `tests/ansi.c/.h`.
-Interpret zpracovává stream i po jednotlivých bajtech, modeluje matici
-25×80, kurzor, viditelnost, pending wrap a počítá wrap/scroll i zápisy do
-25:80. Podporuje přesné používané sekvence a ED; neznámé, poškozené a
-mimorozsahové CUP odmítá. Nové ESC při cleanup může zrušit přerušenou CSI.
-Samostatné testy ověřují i chování samotného modelu.
+The native tests compile the production editor.c, terminal.c and main.c with a mock
+libtermios and a standalone test ANSI interpreter `tests/ansi.c/.h`.
+The interpreter processes the stream even byte by byte, models a 25×80
+matrix, the cursor, visibility and pending wrap, and counts wraps/scrolls as well as writes to
+25:80. It supports exactly the sequences used plus ED; it rejects unknown, malformed and
+out-of-range CUP. A new ESC during cleanup may cancel an interrupted CSI.
+Separate tests also verify the behavior of the model itself.
 
-Každý render se porovnává se samostatně vypočtenými **všemi 2000 buňkami**,
-kurzorem a jeho viditelností. Ověřeny jsou počty řádků 1/5/23/24/64,
-rowoff 0/1/41, první/poslední viditelný řádek, délky 0/1/79/80/81/256,
-coloff 0/1/6/177, kratší sousední řádky, plný viewport, zkrácení a vyprázdnění
-textu bez zbytků, změny diagnostik, opakované refreshe a trvalé varování.
-Capture je omezený a interpret streamuje bez akumulace celé relace.
+Each render is compared against independently computed **all 2000 cells**,
+the cursor and its visibility. Verified are line counts 1/5/23/24/64,
+rowoff 0/1/41, the first/last visible line, lengths 0/1/79/80/81/256,
+coloff 0/1/6/177, shorter neighboring lines, a full viewport, shortening and emptying
+of text without remnants, diagnostic changes, repeated refreshes and the persistent warning.
+The capture is bounded and the interpreter streams without accumulating the entire session.
 
-Největší pozorovaný produkční frame měl **2247 B**, přesně horní mez.
-Zápisy omezené na 1/2/3 bajty prošly včetně rozdělených ANSI sekvencí.
-Chyby před/uvnitř/na konci frame, nulové zápisy a chyby přípravy nevedly
-k hostitelskému přetečení; cleanup zkusí obnovit kurzor, atributy i unbind.
-Test také výslovně potvrzuje, že při selhání všech výstupů nelze viditelnost
-kurzoru zaručit. Všechny B1.1/B1.2 regrese prošly s novým rendererem.
+The largest observed production frame was **2247 B**, exactly the upper bound.
+Writes limited to 1/2/3 bytes passed, including split ANSI sequences.
+Errors before/inside/at the end of the frame, zero-length writes and preparation errors did not lead
+to a host overflow; cleanup attempts to restore the cursor, the attributes and to unbind.
+The test also explicitly confirms that if all outputs fail, cursor visibility
+cannot be guaranteed. All B1.1/B1.2 regressions passed with the new renderer.
 
-ASan/UBSan bez nálezů; LeakSanitizer byl vypnutý kvůli ptrace prostředí.
-MC68010 GCC 13.3.1: bez varování/chyb a nevyřešených symbolů.
-ELF 55712 B včetně debug informací, BIN 7260 B;
+ASan/UBSan with no findings; LeakSanitizer was disabled because of the ptrace environment.
+MC68010 GCC 13.3.1: no warnings/errors and no unresolved symbols.
+ELF 55712 B including debug information, BIN 7260 B;
 text 7238 B, data 4 B, BSS 36500 B, `_end = 0xCAF0`.
-Struktury zůstávají cílově 260 B (editor_row) a 16652 B (editor).
-Žádný heap, souborové I/O, změna knihoven ani linkeru.
+The structures remain 260 B (editor_row) and 16652 B (editor) on the target.
+No heap, file I/O, library changes or linker changes.
 
-V době tohoto historického B1.3a buildu ještě hardwarové testy neproběhly.
-Následně byly uživatelem potvrzeny B1.3b H01–H11 (11/11 PASS) a F3 scénáře
-výše (12/12 PASS). Tyto výsledky automaticky neuzavírají celý B1.
-Latence a obecná sériová propustnost nejsou univerzálně garantovány. Největší frame trvá teoreticky asi 0,585 s
-při 38400 baud a 8N1; rychlé psaní/paste stále nemá garantovanou propustnost.
-Historické Tera Term rozdíly jsou popsány výše; LF-only vstup a zotavení
-neúplných ESC zůstávají omezením.
+At the time of this historical B1.3a build, hardware tests had not yet been performed.
+Subsequently, the user confirmed B1.3b H01–H11 (11/11 PASS) and the F3 scenarios
+above (12/12 PASS). These results do not automatically close the entire B1.
+Latency and general serial throughput are not universally guaranteed. The largest frame theoretically takes about 0.585 s
+at 38400 baud and 8N1; fast typing/paste still has no guaranteed throughput.
+The historical Tera Term differences are described above; LF-only input and recovery from
+incomplete ESC sequences remain limitations.
 
-## Historický build a ověření B1.2
+## Historical build and verification of B1.2
 
-Všechny tři příkazy prošly s návratovým kódem 0:
+All three commands passed with exit code 0:
 
 ```sh
 make -C code/software/kilo68k/tests test
@@ -263,157 +447,157 @@ ASAN_OPTIONS=detect_leaks=0 make -C code/software/kilo68k/tests sanitize
 make -C code/software/kilo68k CPU=68010
 ```
 
-Bez varování/chyb a bez nálezů ASan/UBSan; LeakSanitizer je vypnutý.
-Nové host testy přidávají Up/Down na hranicích i mezi stejně dlouhými řádky,
-všechny sloupce pro kombinace délek 0,1,79,80,81,255,256 v obou směrech,
-clamping bez preferovaného sloupce, prázdné řádky, Home/End, rowoff při
-cy=22/23 až cy=63 a zpět na cy=0, opakované no-op včetně zachování diagnostik,
-Enter s následnou navigací a odmítnutí v plném dokumentu. Každá operace
-ověřuje invarianty a preview výstup; pohyb navíc zachování celého dokumentu.
-Main-loop test potvrzuje, že hraniční Up/Down neposílá zbytečný redraw.
-Všechny dosavadní B1.1 testy zůstávají, kromě záměrně změněného očekávání,
-že Up/Down mezi řádky byly no-op. Parser a cleanup mají regresní pokrytí.
+No warnings/errors and no ASan/UBSan findings; LeakSanitizer is disabled.
+The new host tests add Up/Down at the boundaries and between lines of equal length,
+all columns for the length combinations 0,1,79,80,81,255,256 in both directions,
+clamping without a preferred column, empty lines, Home/End, rowoff at
+cy=22/23 up to cy=63 and back to cy=0, repeated no-ops including preservation of diagnostics,
+Enter followed by navigation, and rejection in a full document. Each operation
+verifies the invariants and the preview output; movement additionally verifies preservation of the entire document.
+A main-loop test confirms that boundary Up/Down does not send an unnecessary redraw.
+All existing B1.1 tests remain, except for the intentionally changed expectation
+that Up/Down between lines were no-ops. The parser and cleanup have regression coverage.
 
-Cílové velikosti B1.2: text 7064 B, data 4 B, BSS 32788 B.
-ELF 53744 B včetně debug informací, BIN 7076 B, `_end = 0xBBB8`.
-Struktury se nemění: cílový editor_row 260 B a editor 16652 B (měření B1.1).
-Žádné nevyřešené symboly, nové knihovny, heap nebo souborové I/O.
-Tehdejší rozsah B1.2 končil navigací a offsety bez plného rendereru.
-Nyní je implementován B1.3a výše; hardwarová validace zůstává budoucí prací.
+B1.2 target sizes: text 7064 B, data 4 B, BSS 32788 B.
+ELF 53744 B including debug information, BIN 7076 B, `_end = 0xBBB8`.
+The structures do not change: target editor_row 260 B and editor 16652 B (B1.1 measurement).
+No unresolved symbols, new libraries, heap or file I/O.
+The B1.2 scope at that time ended with navigation and offsets, without a full renderer.
+B1.3a is now implemented above; hardware validation remains future work.
 
-## Historický build a ověření B1.1
+## Historical build and verification of B1.1
 
-Příkaz `make -C code/software/kilo68k CPU=68010` prošel kompilací i linkováním
-bez varování/chyb po opravě porovnání znaménkovosti offsetů uint16_t.
-ELF 53744 B včetně debug informací, BIN 7080 B;
+The command `make -C code/software/kilo68k CPU=68010` passed compilation and linking
+without warnings/errors after fixing the signedness comparison of the uint16_t offsets.
+ELF 53744 B including debug information, BIN 7080 B;
 text 7058 B, data 4 B, BSS 32788 B, `_end = 0xBBBC`.
-Z DWARF cílového editor.o: sizeof(struct editor_row) = 260 B,
-sizeof(struct editor) = 16652 B. Nejde pouze o odhad podle hostitelského ABI.
-Žádné nevyřešené symboly, heap ani FAT; původní linker a knihovny beze změny.
+From the DWARF of the target editor.o: sizeof(struct editor_row) = 260 B,
+sizeof(struct editor) = 16652 B. This is not merely an estimate based on the host ABI.
+No unresolved symbols, heap or FAT; the original linker and libraries are unchanged.
 
-Reprodukovatelné native testy jsou v `tests/`, mimo firmware zdroje:
+Reproducible native tests are in `tests/`, outside the firmware sources:
 
 ```sh
 make -C code/software/kilo68k/tests test
 make -C code/software/kilo68k/tests sanitize
 ```
 
-Prostředí, v němž LeakSanitizer nefunguje pod ptrace, může použít:
+An environment in which LeakSanitizer does not work under ptrace may use:
 
 ```sh
 ASAN_OPTIONS=detect_leaks=0 make -C code/software/kilo68k/tests sanitize
 ```
 
-Host testy používají skutečné editor.c, terminal.c a main.c s mock termios
-API a původní hlavičkou termios. Host-only libc a memmove patří pouze testům.
-Ověřují každý split pro délky 0–256 a všechny pozice, pořadí následných řádků,
-posun až do slotu 63, opakované atomické odmítnutí 65. řádku, existující
-editaci ve všech pozicích a délkových mezích, offsety, NUL a ASCII invarianty
-po každé operaci, bounded preview výstup, CR/LF/CRLF, parserové regrese,
-Ctrl+Q, lifecycle a chyby I/O. Příprava přímých fixtures v testu není novou
-aplikační navigací. V této historické etapě B1.1 byly Up/Down no-op;
-v aktuální B1.2 je nahrazuje navigace popsaná výše.
+The host tests use the real editor.c, terminal.c and main.c with a mock termios
+API and the original termios header. The host-only libc and memmove belong only to the tests.
+They verify every split for lengths 0–256 and all positions, the order of subsequent lines,
+shifting up to slot 63, repeated atomic rejection of the 65th line, existing
+editing at all positions and length bounds, offsets, NUL and ASCII invariants
+after every operation, bounded preview output, CR/LF/CRLF, parser regressions,
+Ctrl+Q, lifecycle and I/O errors. Preparing direct fixtures in the test is not new
+application navigation. In this historical B1.1 stage, Up/Down were no-ops;
+in the current B1.2 they are replaced by the navigation described above.
 
-Běžný host test i ASan/UBSan s detect_leaks=0 prošly. LeakSanitizer tímto
-není ověřen. Hardwarové testy B1.1 nebyly provedeny; acceptance se odkládá
-do dokončení plného B1 rendereru. Zde končí rozsah B1.1, bez dalších etap.
+The regular host test and ASan/UBSan with detect_leaks=0 passed. LeakSanitizer is thereby
+not verified. B1.1 hardware tests were not performed; acceptance is deferred
+until the full B1 renderer is completed. The B1.1 scope ends here, with no further stages.
 
-## Historické hostitelské ověření M2.2-A
+## Historical host verification of M2.2-A
 
-GCC m68k-elf-rosco 13.3.1 (20240927): kompilace i linkování bez varování
-a chyb po opravě označení záměrného fall-through v Backspace větvi.
-ELF 48900 B včetně debug informací, BIN 6132 B;
+GCC m68k-elf-rosco 13.3.1 (20240927): compilation and linking without warnings
+or errors after marking the intentional fall-through in the Backspace branch.
+ELF 48900 B including debug information, BIN 6132 B;
 text 6118 B, data 4 B, BSS 16412 B. `_end = 0x7810`.
-Významná část BSS patří existujícímu startupu a libtermios.
-ELF nemá nevyřešené symboly; aplikace nepřilinkovala heap ani FAT.
+A significant part of the BSS belongs to the existing startup and libtermios.
+The ELF has no unresolved symbols; the application did not link in a heap or FAT.
 
-Dočasný hostitelský harness mimo repozitář (`/tmp/kilo68k-review/check.c`)
-s náhradou termios API ověřil skutečné aplikační zdroje:
+A temporary host harness outside the repository (`/tmp/kilo68k-review/check.c`)
+with a substitute termios API verified the real application sources:
 
-- Každou délku 0–256 a každou pozici kurzoru: vložení, Backspace a Delete
-  proti referenčnímu textu, včetně zachování textu při zaplnění.
-- NUL, rozsahy délky/kurzoru/offsetu, horizontální viewport a výstupní pozici
-  kurzoru při každé takové operaci; postupné vymazání plného řádku.
-- CSI/SS3, opakované ESC, timeouty, neznámé/poškozené/příliš dlouhé sekvence,
-  Ctrl+Q při zotavení a ignorování `0x1C`, CR a Tab.
-- Cleanup při selhání bind/getattr/setattr/read/write/restore/unbind,
-  částečné a nulové zápisy a absenci redraw při idle timeoutu.
+- Every length 0–256 and every cursor position: insertion, Backspace and Delete
+  against a reference text, including preservation of the text when full.
+- NUL, length/cursor/offset ranges, the horizontal viewport and the output cursor
+  position for every such operation; gradual deletion of a full line.
+- CSI/SS3, repeated ESC, timeouts, unknown/malformed/overlong sequences,
+  Ctrl+Q during recovery and ignoring of `0x1C`, CR and Tab.
+- Cleanup on failure of bind/getattr/setattr/read/write/restore/unbind,
+  partial and zero-length writes, and the absence of redraw on an idle timeout.
 
-Výsledek: hostitelské kontroly prošly s AddressSanitizer a UBSan.
-LeakSanitizer nemůže v tomto prostředí pod ptrace běžet; kontrola byla
-opakována s `ASAN_OPTIONS=detect_leaks=0`. Harness není součást aplikace.
-Tyto testy nenahrazují spuštění na skutečné MC68010 desce.
+Result: the host checks passed with AddressSanitizer and UBSan.
+LeakSanitizer cannot run under ptrace in this environment; the check was
+repeated with `ASAN_OPTIONS=detect_leaks=0`. The harness is not part of the application.
+These tests do not replace running on a real MC68010 board.
 
-## Historická hardwarová validace M2.2-A
+## Historical hardware validation of M2.2-A
 
-Předchozí jednorádkový editor M2.2-A dokončil **18/18 plánovaných scénářů na skutečném hardware
-(HW 01–07 včetně podtestů), všechny PASS**, podle výsledků potvrzených
-uživatelem. Testované prostředí: skutečné rosco_m68k, CPU MC68010,
+The earlier single-line editor M2.2-A completed **18/18 planned scenarios on real hardware
+(HW 01–07 including subtests), all PASS**, according to results confirmed
+by the user. Tested environment: a real rosco_m68k, MC68010 CPU,
 5 MB RAM, PuTTY, 38400 baud, 8N1.
 
-Autoritativním záznamem podrobných postupů a pozorovaných výsledků je
+The authoritative record of the detailed procedures and observed results is
 [docs/KILO_DEVELOPMENT_CHECKPOINT.md](../../../docs/KILO_DEVELOPMENT_CHECKPOINT.md).
-PASS se vztahuje na zaznamenané scénáře, nikoli na všechny kombinace vstupů.
-Warm boot po ukončení Ctrl+Q je očekávané chování platformy; následná reakce
-firmware na Enter byla potvrzena. Všechna nastavení terminálu nebyla
-nezávisle ověřena. Hardwarové testy nejsou formálním důkazem paměťové bezpečnosti.
+PASS applies to the recorded scenarios, not to all input combinations.
+A warm boot after exiting with Ctrl+Q is expected platform behavior; the subsequent firmware
+response to Enter was confirmed. Not all terminal settings were
+independently verified. Hardware tests are not a formal proof of memory safety.
 
-Historická omezení při uzavření M2.2-A: poškozené/neúplné ESC sekvence a chybové cesty nebyly
-komplexně hardwarově otestovány; konfigurace s 1 MB RAM ani propustnost
-rychlého vkládání (fast paste) nebyly hardwarově otestovány. Rozdíly chování
-kláves v Tera Termu zůstávají nevyřešené. Rozsah aplikace zůstává jeden
-RAM-only ASCII řádek do 256 znaků, bez filesystemu, souborového I/O
-a dynamické alokace paměti.
-Tento odstavec popisuje historickou baseline A, nikoli aktuální model B1.1.
+Historical limitations at the closure of M2.2-A: malformed/incomplete ESC sequences and error paths were not
+comprehensively tested on hardware; neither the 1 MB RAM configuration nor the throughput
+of fast insertion (fast paste) was tested on hardware. Differences in key
+behavior in Tera Term remain unresolved. The application scope remains a single
+RAM-only ASCII line of up to 256 characters, without a filesystem, file I/O
+or dynamic memory allocation.
+This paragraph describes the historical baseline A, not the current B1.1 model.
 
-## Historický postup pro opakování a rozšíření testů M2.2-A
+## Historical procedure for repeating and extending the M2.2-A tests
 
-Následující širší postup není totožný se seznamem 18 dokončených scénářů;
-obsahuje také dosud neověřené varianty. Skutečně potvrzený rozsah určuje
-výše odkazovaný checkpoint.
-Postup není přejímacím plánem B1.3a: od B1.1 se změnil status a Enter
-dělí dokument; B1.3a nově používá plný renderer. Jeho hardwarové testy
-v této historické etapě ještě nebyly provedeny. Aktuální F3 výsledky jsou
-uvedeny v úvodu a F3 checkpointu; následující starý postup není aktuálním
-pokynem k testování.
+The following broader procedure is not identical to the list of 18 completed scenarios;
+it also contains variants not yet verified. The actually confirmed scope is determined by
+the checkpoint referenced above.
+The procedure is not an acceptance plan for B1.3a: since B1.1 the status has changed and Enter
+splits the document; B1.3a newly uses a full renderer. Its hardware tests
+had not yet been performed in this historical stage. The current F3 results are
+given in the introduction and in the F3 checkpoint; the following old procedure is not a current
+testing instruction.
 
-1. Na potvrzené 5MB desce MC68010 použijte Windows, COM6, 38400 baud,
-   8N1, flow control None, lokální echo vypnuté, terminál 80×25.
-   Pro první test použijte PuTTY. Nahrajte BIN obvyklým postupem rosco_m68k.
-2. Ověřte titulek, trvalé RAM ONLY varování, prázdný řádek 5,
-   délku/kurzor/offset 000 a viditelný kurzor ve sloupci 1. Několik sekund
-   nepište: žádné blikání či periodické překreslování.
-3. Napište `abcd`, dvakrát Left a `X`: očekávejte `abXcd` a cursor 003.
-   Backspace vrátí `abcd` a cursor 002; Delete dá `abd` a cursor 002.
-   Home, Backspace: beze změny. End, Delete: beze změny. Home, Delete
-   dá `bd`. End a dva Backspace vrátí prázdný řádek.
-4. Stiskněte Enter, Tab, Up/Down, Ctrl+A/B/C/P, q a Q. Pouze q a Q
-   se mají vložit jako text. Vymažte je Backspace. Volitelně pošlete `0x1C`:
-   aplikace nesmí skončit ani změnit text.
-5. Zadejte vzor `0123456789abcdef` šestnáctkrát, celkem přesně 256 znaků.
-   Při pomalém vkládání sledujte přechody délek 079/080/081 a 255/256;
-   kurzor nesmí opustit řádek 5. Na konci: délka 256, cursor 256,
-   offset 177, fyzický sloupec 80. Další znak musí zobrazit FULL,
-   ale zachovat text a souřadnice. Totéž zkuste při Home a uprostřed řádku.
-6. End, Backspace: délka 255. Vložte původní poslední znak `f`:
-   délka opět 256. Projeďte celý text Left/Right a Home/End; ověřte
-   původní opakovaný vzor a scrolling v obou směrech. Opakovaným Delete
-   od Home vymažte řádek; na nule další mazání nesmí nic poškodit.
-7. Pošlete doslovné bajty sekvencí (například terminálovým makrem/sériovým
-   nástrojem): `1B 5B 39 7E` (neznámá CSI), `1B 1B 5B 44` (opakovaný ESC),
-   ESC + `[` + 32 číslic `1` + `~` (překročení limitu). Číslice ani `~`
-   se nesmějí vložit. U neúplné `1B 5B` vyčkejte >0,1 s, poté pošlete
-   `33 7E`; oba bajty se zahodí. Následné `x` se má vložit normálně.
-   Samostatný ESC s prodlevou nemá měnit dokument. Ověřte také SS3 Left/Right
-   `1B 4F 44` / `1B 4F 43` a CSI Home/End/Delete dle mapování výše.
-8. Ctrl+Q v PuTTY musí ihned ukončit aplikaci, zobrazit kurzor a závěrečný
-   text, pak vrátit očekávané chování firmware. Opakujte spuštění a ukončete
-   také po neúplné CSI: `1B 5B`, prodleva, `11`.
-9. Podle potřeby opakujte v Tera Term 5.6.1; anomálii klávesy Ctrl+Q
-   zaznamenejte odděleně a ukončení ověřte odesláním skutečného bajtu `11`.
-   Zapište každý výsledek, terminál, zjištěné odchylky a odezvu při psaní.
+1. On the confirmed 5MB MC68010 board, use Windows, COM6, 38400 baud,
+   8N1, flow control None, local echo off, an 80×25 terminal.
+   Use PuTTY for the first test. Upload the BIN using the usual rosco_m68k procedure.
+2. Verify the title, the persistent RAM ONLY warning, an empty row 5,
+   length/cursor/offset 000 and a visible cursor in column 1. Do not type for
+   a few seconds: no flickering or periodic redrawing.
+3. Type `abcd`, Left twice and `X`: expect `abXcd` and cursor 003.
+   Backspace returns `abcd` and cursor 002; Delete gives `abd` and cursor 002.
+   Home, Backspace: unchanged. End, Delete: unchanged. Home, Delete
+   gives `bd`. End and two Backspaces return an empty line.
+4. Press Enter, Tab, Up/Down, Ctrl+A/B/C/P, q and Q. Only q and Q
+   should be inserted as text. Delete them with Backspace. Optionally send `0x1C`:
+   the application must neither exit nor change the text.
+5. Enter the pattern `0123456789abcdef` sixteen times, exactly 256 characters in total.
+   While inserting slowly, watch the length transitions 079/080/081 and 255/256;
+   the cursor must not leave row 5. At the end: length 256, cursor 256,
+   offset 177, physical column 80. The next character must display FULL,
+   but preserve the text and coordinates. Try the same at Home and in the middle of the line.
+6. End, Backspace: length 255. Insert the original last character `f`:
+   length 256 again. Traverse the entire text with Left/Right and Home/End; verify
+   the original repeated pattern and scrolling in both directions. Using repeated Delete
+   from Home, delete the line; at zero, further deletion must not corrupt anything.
+7. Send the literal bytes of the sequences (for example, with a terminal macro/serial
+   tool): `1B 5B 39 7E` (unknown CSI), `1B 1B 5B 44` (repeated ESC),
+   ESC + `[` + 32 digits `1` + `~` (limit exceeded). Neither the digits nor `~`
+   may be inserted. For the incomplete `1B 5B`, wait >0.1 s, then send
+   `33 7E`; both bytes are discarded. A subsequent `x` should be inserted normally.
+   A standalone ESC followed by a pause must not change the document. Also verify SS3 Left/Right
+   `1B 4F 44` / `1B 4F 43` and CSI Home/End/Delete according to the mapping above.
+8. Ctrl+Q in PuTTY must immediately exit the application, show the cursor and the final
+   text, and then return to the expected firmware behavior. Repeat the launch and also exit
+   after an incomplete CSI: `1B 5B`, pause, `11`.
+9. As needed, repeat in Tera Term 5.6.1; record the Ctrl+Q key anomaly
+   separately and verify exit by sending the actual byte `11`.
+   Record each result, the terminal, any deviations found and the typing responsiveness.
 
-Omezení: rychlé hromadné vkládání nemá zaručenou propustnost; výkon se zatím
-neměřil. Nejde o víceřádkový editor ani terminál s vyjednáváním velikosti.
-Zaznamenaných 18/18 scénářů M2.2-A prošlo na desce; samotný úspěšný build
-a hostitelské testy nenahrazují další hardwarová ověření mimo tento rozsah.
+Limitations: fast bulk insertion has no guaranteed throughput; performance has not yet
+been measured. This is neither a multiline editor nor a terminal with size negotiation.
+The recorded 18/18 M2.2-A scenarios passed on the board; a successful build
+and host tests alone do not replace further hardware verification beyond this scope.
