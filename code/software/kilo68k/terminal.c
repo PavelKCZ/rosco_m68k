@@ -1,6 +1,7 @@
 /* Terminal lifecycle adapted from Kilo68k M2.1; BSD-2-Clause, see LICENSE. */
 #include <termios.h>
 #include "terminal.h"
+#include "d07_diag.h"
 
 enum parser_state { INPUT, ESCAPE, CSI, SS3, DISCARD, QUIET };
 static enum parser_state state;
@@ -28,6 +29,9 @@ int terminal_diag_reset(void) {
     diag = (struct terminal_rx_diagnostics){0};
     diag_active = 1;
     diag_frozen = 0;
+#ifdef KILO_D07_ENABLED
+    d07_reset();
+#endif
     return 0;
 }
 void terminal_diag_snapshot(struct terminal_rx_diagnostics *out, int triggered) {
@@ -60,13 +64,34 @@ static int direct_write(const char *data, unsigned int count) {
     return 0;
 }
 
+#ifdef KILO_D07_ENABLED
+/* No new polling: wrap only the three existing actual read call sites. */
+static int diagnostic_read(unsigned char *c, uint8_t source) {
+    int n;
+#ifdef KILO_D07_TRACE_TIMING
+    d07_read_begin((uint16_t)rx_count);
+#endif
+    n = rosco_termios_read(0, c, 1);
+    if (n == 1) d07_rx(*c, source, (uint16_t)rx_count);
+#ifdef KILO_D07_TRACE_TIMING
+    d07_read_end(n, source == D07_DIRECT_TIMED, (uint16_t)rx_count);
+#endif
+    return n;
+}
+#endif
+
 /* Poll only with VMIN=VTIME=0. A zero result is not a parser timeout.
  * The fixed budget guarantees TX progress even under continuous RX. */
 static int pump_rx(void) {
     unsigned int i;
     for (i = 0; i < RX_PUMP_LIMIT; ++i) {
         unsigned char c;
-        int n = rosco_termios_read(0, &c, 1);
+        int n;
+#ifdef KILO_D07_ENABLED
+        n = diagnostic_read(&c, D07_PUMP);
+#else
+        n = rosco_termios_read(0, &c, 1);
+#endif
         if (n == 0) return 0;
         if (n != 1) return -1;
         DIAG_COUNT(rx_poll);
@@ -95,7 +120,12 @@ int terminal_service_rx(void) {
     /* Restore even if entering polling or pumping failed. A failed restore
      * permanently blocks subsequent reads, services and writes. */
     if (tcsetattr(0, TCSANOW, &timed_raw) < 0) failed = 1;
-    if (failed) transport_error = 1;
+    if (failed) {
+        transport_error = 1;
+#ifdef KILO_D07_ENABLED
+        d07_error();
+#endif
+    }
     return failed ? -1 : 0;
 }
 
@@ -115,7 +145,12 @@ int terminal_write(const char *data, unsigned int count) {
     }
     /* Attempt restoration even if switching to polling or I/O failed. */
     if (tcsetattr(0, TCSANOW, &timed_raw) < 0) failed = 1;
-    if (failed) transport_error = 1;
+    if (failed) {
+        transport_error = 1;
+#ifdef KILO_D07_ENABLED
+        d07_error();
+#endif
+    }
     return failed ? -1 : 0;
 }
 
@@ -130,6 +165,9 @@ int terminal_open(void) {
     used = 0;
     bound = have_saved = ready = transport_error = 0;
     rx_head = rx_count = 0;
+#ifdef KILO_D07_ENABLED
+    d07_reset();
+#endif
 #ifdef KILO_RX_DIAGNOSTICS
     diag = (struct terminal_rx_diagnostics){0};
     diag_active = diag_frozen = 0;
@@ -153,6 +191,9 @@ int terminal_open(void) {
 
 int terminal_close(int failed) {
     int result = failed != 0 || transport_error;
+#ifdef KILO_D07_ENABLED
+    if (result) d07_error();
+#endif
     ready = 0;
     int restored = 0;
     if (bound) {
@@ -211,6 +252,9 @@ static enum terminal_input_result parse_byte(unsigned char c, int *key) {
 #ifdef KILO_RX_DIAGNOSTICS
         /* Raw control events only; command policy belongs to main.c. */
         if (c == 18 || c == 20) { *key = c; return TERMINAL_INPUT_EVENT; }
+#ifdef KILO_D07_ENABLED
+        if (c == 21 || c == 7) { *key = c; return TERMINAL_INPUT_EVENT; }
+#endif
 #endif
         if (c == 13) *key = KEY_ENTER; /* Raw CR; LF is always ignored. */
         else if (c == 8 || c == 127) *key = KEY_BACKSPACE;
@@ -250,7 +294,11 @@ static enum terminal_input_result read_input(int *key, int polling) {
         int failed = 0;
         if (tcsetattr(0, TCSANOW, &polling_raw) < 0) failed = 1;
         if (!failed) {
+#ifdef KILO_D07_ENABLED
+            n = diagnostic_read(&c, D07_DIRECT_POLL);
+#else
             n = rosco_termios_read(0, &c, 1);
+#endif
             if (n == 1) { DIAG_COUNT(rx_direct); }
             if (n < 0 || n > 1) failed = 1;
         }
@@ -259,21 +307,49 @@ static enum terminal_input_result read_input(int *key, int polling) {
         if (tcsetattr(0, TCSANOW, &timed_raw) < 0) failed = 1;
         if (failed) {
             transport_error = 1;
+#ifdef KILO_D07_ENABLED
+            d07_error();
+#endif
             return TERMINAL_INPUT_ERROR;
         }
     } else {
+#ifdef KILO_D07_ENABLED
+        n = diagnostic_read(&c, D07_DIRECT_TIMED);
+#else
         n = rosco_termios_read(0, &c, 1);
+#endif
         if (n == 1) { DIAG_COUNT(rx_direct); }
         if (n < 0 || n > 1) {
             transport_error = 1;
+#ifdef KILO_D07_ENABLED
+            d07_error();
+#endif
             return TERMINAL_INPUT_ERROR;
         }
     }
     if (n == 0) {
-        if (!polling) parser_timeout();
+        if (!polling) {
+            parser_timeout();
+#ifdef KILO_D07_ENABLED
+            d07_request_timeout();
+#endif
+        }
         return TERMINAL_INPUT_EMPTY;
     }
+#ifdef KILO_D07_ENABLED
+    d07_consumed();
+    /* ESC aborts a partial page request, but retains original ANSI handling. */
+    if (c == 27) d07_request_cancel();
+    {
+        enum terminal_input_result result = parse_byte(c, key);
+        /* Ignored controls/high bytes also invalidate a partial page packet.
+         * ANSI parser semantics remain entirely in parse_byte. */
+        if (result == TERMINAL_INPUT_PROGRESS) d07_request_cancel();
+        return result;
+    }
+#else
     return parse_byte(c, key);
+#endif
 }
 
 enum terminal_input_result terminal_read_input(int *key) {
@@ -342,5 +418,17 @@ int terminal_diag_report(const struct terminal_rx_diagnostics *s) {
         report_value(17, "Ctrl-T included: ", s->ctrl_t_included) < 0 ||
         terminal_write(note, sizeof(note) - 1U) < 0) return -1;
     return 0;
+}
+#endif
+
+#ifdef KILO_D07_ENABLED
+int terminal_d07_arm(int fixture_valid) {
+    if (!fixture_valid || !ready || transport_error || state != INPUT ||
+        rx_count || !diag_active || diag_frozen) return 0;
+    return d07_arm(diag.rx_direct, diag.rx_poll);
+}
+void terminal_d07_freeze(void) {
+    if (ready && !transport_error && state == INPUT)
+        d07_freeze(diag.rx_direct, diag.rx_poll, (uint16_t)rx_count);
 }
 #endif

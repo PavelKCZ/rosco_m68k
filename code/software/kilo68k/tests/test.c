@@ -1,4 +1,4 @@
-/* Native B1.1/B1.2/B1.3a tests against production sources, with termios mocks.
+/* Native B1.1/B1.2/B1.3a/M2.3 tests against production sources, with termios mocks.
  * BSD-2-Clause; see ../LICENSE. No serial device or filesystem is used. */
 #include <assert.h>
 #include <stdio.h>
@@ -9,7 +9,7 @@
 #include "ansi.h"
 
 static struct editor e, before;
-static char reference[EDITOR_MAX_COLS + 1U];
+static char reference[EDITOR_CAPACITY + 1U];
 static char output[8192];
 static unsigned int output_length;
 static unsigned int largest_frame;
@@ -35,7 +35,7 @@ enum batch_case {
     B_SINGLE, B_MULTI, B_130, B_CONTINUOUS, B_PROGRESS,
     B_ESC_BOUNDARY, B_SS3_BOUNDARY, B_CSI_EMPTY, B_SS3_EMPTY,
     B_ESC_TIMEOUT, B_UNKNOWN, B_MALFORMED, B_DISCARD, B_QUIET,
-    B_NOOPS, B_MOVES, B_FULL_LINE, B_FULL_DOC, B_QUIT,
+    B_NOOPS, B_MOVES, B_LONG_LINE, B_MANY_LINES, B_QUIT, B_JOIN_BS, B_JOIN_DELETE,
     B_RX_ERROR, B_POLL_ENTRY, B_POLL_RESTORE, B_RENDER_ERROR, B_TX_ERROR,
     B_OVERFLOW, B_RESET, B_RESET_FIFO, B_RESET_EDIT, B_RESET_DIRTY,
     B_SNAPSHOT, B_REPORT_ERROR
@@ -205,59 +205,95 @@ int rosco_termios_write(int fd, const void *data, unsigned int count) {
     return (int)count;
 }
 
-static void invariants(void) {
-    unsigned int i, j;
-    assert(e.row_count >= 1 && e.row_count <= EDITOR_MAX_ROWS);
-    assert(e.cy < e.row_count && e.cx <= e.rows[e.cy].length);
-    assert(e.coloff <= e.cx && (unsigned int)e.cx - e.coloff < EDITOR_COLS);
-    assert(e.rowoff <= e.cy && (unsigned int)e.cy - e.rowoff < EDITOR_TEXT_ROWS);
-    for (i = 0; i < e.row_count; ++i) {
-        assert(e.rows[i].length <= EDITOR_MAX_COLS);
-        assert(e.rows[i].text[e.rows[i].length] == '\0');
-        for (j = 0; j < e.rows[i].length; ++j)
-            assert(e.rows[i].text[j] >= 32 && e.rows[i].text[j] <= 126);
-    }
-    assert(e.diagnostic <= EDITOR_DIAG_DOCUMENT_FULL);
+/* ---- M2.3 gap-buffer editor model helpers ---------------------------- */
+
+static char store[EDITOR_CAPACITY];
+static char before_text[EDITOR_CAPACITY];
+static uint32_t before_length;
+static char build[EDITOR_CAPACITY + 1U];
+static uint32_t build_length;
+static unsigned int build_lines;
+static char line_buffer[EDITOR_CAPACITY + 1U];
+static char compare_buffer[4096];
+static char model[EDITOR_CAPACITY];
+static uint32_t model_length;
+
+static char at(uint32_t i) {
+    char c = 0;
+    assert(editor_read(&e, i, &c, 1) == 1);
+    return c;
 }
+
+static void invariants(void) {
+    assert(editor_check(&e) == 0);
+    assert(e.coloff <= e.cx && e.cx - e.coloff < EDITOR_COLS);
+    assert(e.rowoff <= e.cy && e.cy - e.rowoff < EDITOR_TEXT_ROWS);
+    assert(e.diagnostic <= EDITOR_DIAG_DOCUMENT_FULL);
+    assert(editor_length(&e) <= e.capacity);
+}
+
+/* Start offset of line index by an independent scan from the origin. */
+static uint32_t line_start_of(uint32_t index) {
+    uint32_t i = 0, total = editor_length(&e);
+    while (index) {
+        assert(i < total);
+        if (at(i++) == '\n') --index;
+    }
+    return i;
+}
+
+static uint32_t line_len_at(uint32_t start) {
+    uint32_t n = 0, total = editor_length(&e);
+    while (start + n < total && at(start + n) != '\n') ++n;
+    return n;
+}
+
+static const char *line_text(uint32_t index) {
+    uint32_t start = line_start_of(index), n = line_len_at(start);
+    assert(editor_read(&e, start, line_buffer, n) == n);
+    line_buffer[n] = '\0';
+    return line_buffer;
+}
+
+static uint32_t line_len(uint32_t index) { return line_len_at(line_start_of(index)); }
 
 static void check_editor_screen(void) {
     static const char warning[] = "RAM ONLY - Ctrl-Q exits immediately and discards all text.";
-    char status[80];
+    char status[128];
     const char *diagnostic;
     int length;
-    /* Compute every expected cell from document coordinates, independently
-     * of ANSI serialization and the renderer's clipping/append helpers. */
+    uint32_t pos = e.top_start;
+    /* Expected cells from document coordinates (top_start itself is verified
+     * independently by editor_check), not from the renderer's helpers. */
     memset(expected_screen, ' ', sizeof(expected_screen));
-    for (unsigned int y = 0; y < 23; ++y) {
-        for (unsigned int x = 0; x < 80; ++x) {
-            unsigned int doc_y = y + e.rowoff, doc_x = x + e.coloff;
-            if (doc_y < e.row_count && doc_x < e.rows[doc_y].length)
-                expected_screen[y][x] = e.rows[doc_y].text[doc_x];
-        }
+    for (uint32_t y = 0; y < 23 && e.rowoff + y < e.line_count; ++y) {
+        uint32_t n = line_len_at(pos);
+        for (uint32_t x = 0; x < 80 && e.coloff + x < n; ++x)
+            expected_screen[y][x] = at(pos + e.coloff + x);
+        pos += n + 1U;
     }
-    diagnostic = e.diagnostic == EDITOR_DIAG_READY ? "READY" :
-        e.diagnostic == EDITOR_DIAG_LINE_FULL ? "LINE FULL" : "DOCUMENT FULL";
-    length = snprintf(status, sizeof(status), "Row %03u/%03u Len %03u/256 Col %03u Off %03u,%03u | %s",
-             (unsigned int)e.cy + 1U, (unsigned int)e.row_count,
-             (unsigned int)e.rows[e.cy].length, (unsigned int)e.cx,
-             (unsigned int)e.rowoff, (unsigned int)e.coloff, diagnostic);
-    assert(length >= 0 && (unsigned int)length < sizeof(status) && length <= 80);
+    diagnostic = e.diagnostic == EDITOR_DIAG_READY ? "READY" : "DOCUMENT FULL";
+    length = snprintf(status, sizeof(status), "Row %lu/%lu Col %lu/%lu Used %lu/%lu | %s",
+             (unsigned long)e.cy + 1UL, (unsigned long)e.line_count,
+             (unsigned long)e.cx, (unsigned long)e.line_length,
+             (unsigned long)editor_length(&e), (unsigned long)e.capacity, diagnostic);
+    assert(length >= 0 && length <= 76);
     memcpy(expected_screen[23], status, (unsigned int)length);
-    assert(sizeof(warning) - 1 <= 79);
     memcpy(expected_screen[24], warning, sizeof(warning) - 1);
     assert(memcmp(screen.cells, expected_screen, sizeof(expected_screen)) == 0);
-    assert(screen.row == (unsigned int)e.cy - e.rowoff + 1U);
-    assert(screen.col == (unsigned int)e.cx - e.coloff + 1U);
+    assert(screen.row == e.cy - e.rowoff + 1U);
+    assert(screen.col == e.cx - e.coloff + 1U);
     assert(screen.visible && !screen.pending_wrap && screen.state == 0 && !screen.error);
     assert(screen.wraps == 0 && screen.scrolls == 0 && screen.bottom_right_writes == 0);
 }
 
 static void render_check(void) {
+    invariants();
     output_length = 0;
     model_output = 1;
     assert(editor_render(&e) == 0);
     model_output = 0;
-    assert(output_length <= 2247 && output_length < 4096);
+    assert(output_length <= EDITOR_FRAME_BOUND && output_length < 4096);
     if (output_length > largest_frame) largest_frame = output_length;
     check_editor_screen();
     assert(!strchr(output, '\n') && !strchr(output, '\r'));
@@ -271,188 +307,336 @@ static int key(int k) {
     return result;
 }
 
-static void init(void) {
-    unsigned int i;
-    editor_init(&e);
-    assert(e.row_count == 1 && e.cx == 0 && e.cy == 0);
+/* Bulk edits for large documents: result checked, full checks done later. */
+static int fast_key(int k) {
+    int result = editor_key(&e, k);
+    assert(result >= 0);
+    return result;
+}
+
+static void init_capacity(char *storage, uint32_t capacity) {
+    assert(editor_init(&e, storage, capacity) == 0);
+    assert(e.line_count == 1 && e.cx == 0 && e.cy == 0 && editor_length(&e) == 0);
     assert(e.coloff == 0 && e.rowoff == 0 && e.diagnostic == EDITOR_DIAG_READY);
-    for (i = 0; i < EDITOR_MAX_ROWS; ++i)
-        assert(e.rows[i].length == 0 && e.rows[i].text[0] == '\0');
     invariants();
 }
 
-/* Set up an explicit valid host fixture, not an application navigation API. */
-static void row(unsigned int index, const char *s) {
-    size_t n = strlen(s);
-    assert(index < EDITOR_MAX_ROWS && n <= EDITOR_MAX_COLS);
-    memcpy(e.rows[index].text, s, n + 1);
-    e.rows[index].length = (uint16_t)n;
-}
+static void init(void) { init_capacity(store, EDITOR_CAPACITY); }
 
-static void cursor(unsigned int cy, unsigned int cx) {
-    e.cy = (uint16_t)cy;
-    e.cx = (uint16_t)cx;
-    e.coloff = (uint16_t)(cx >= 80 ? cx - 79 : 0);
-    e.rowoff = (uint16_t)(cy >= 23 ? cy - 22 : 0);
+static void doc_begin(void) { build_length = 0; build_lines = 0; }
+static void doc_add(const char *s, uint32_t n) {
+    if (build_lines++) build[build_length++] = '\n';
+    assert(build_length + n <= EDITOR_CAPACITY);
+    memcpy(build + build_length, s, n);
+    build_length += n;
+}
+static void doc_str(const char *s) { doc_add(s, (uint32_t)strlen(s)); }
+static void doc_end(void) {
+    assert(editor_load(&e, build, build_length) == 0);
+    assert(e.line_count == (build_lines ? build_lines : 1U));
     invariants();
 }
 
+/* Cursor with the minimal view scrolled from the origin. */
+static void cursor(uint32_t cy, uint32_t cx) {
+    assert(editor_goto(&e, cy, cx) == 0);
+    assert(e.coloff == (cx >= 80 ? cx - 79 : 0));
+    assert(e.rowoff == (cy >= 23 ? cy - 22 : 0));
+    invariants();
+}
+
+static void snapshot(void) {
+    before = e;
+    before_length = editor_read(&e, 0, before_text, EDITOR_CAPACITY);
+    assert(before_length == editor_length(&e));
+}
+
+static int same_text(void) {
+    uint32_t done = 0;
+    if (editor_length(&e) != before_length) return 0;
+    while (done < before_length) {
+        uint32_t n = editor_read(&e, done, compare_buffer, sizeof(compare_buffer));
+        if (memcmp(compare_buffer, before_text + done, n) != 0) return 0;
+        done += n;
+    }
+    return 1;
+}
+
+/* The only permitted state change is the diagnostic. */
 static void unchanged(uint8_t diagnostic) {
-    before.diagnostic = diagnostic;
-    assert(memcmp(&e, &before, sizeof(e)) == 0);
+    assert(same_text());
+    assert(e.line_count == before.line_count && e.cy == before.cy && e.cx == before.cx);
+    assert(e.line_start == before.line_start && e.line_length == before.line_length);
+    assert(e.rowoff == before.rowoff && e.coloff == before.coloff);
+    assert(e.top_start == before.top_start && e.capacity == before.capacity);
+    assert(e.diagnostic == diagnostic);
+}
+
+static void fill_reference(uint32_t n, char base) {
+    for (uint32_t i = 0; i < n; ++i) reference[i] = (char)(base + i % 26);
+    reference[n] = '\0';
+}
+
+/* ---- tests -------------------------------------------------------------- */
+
+static void basic_tests(void) {
+    init(); render_check();
+    snapshot();
+    const int noops[] = {KEY_LEFT, KEY_RIGHT, KEY_UP, KEY_DOWN, KEY_HOME, KEY_END,
+                         KEY_BACKSPACE, KEY_DELETE, KEY_NONE, 0, 9, 27, 127, 128, 255};
+    for (unsigned int i = 0; i < sizeof(noops) / sizeof(*noops); ++i) {
+        assert(key(noops[i]) == 0);
+        unchanged(EDITOR_DIAG_READY);
+    }
+    const char *word = "hello";
+    for (unsigned int i = 0; word[i]; ++i) assert(key(word[i]) == 1);
+    assert(e.line_count == 1 && e.cx == 5 && editor_length(&e) == 5);
+    assert(key(KEY_ENTER) == 1 && e.line_count == 2 && e.cy == 1 && e.cx == 0);
+    for (unsigned int i = 0; word[i]; ++i) key("world"[i]);
+    assert(strcmp(line_text(0), "hello") == 0 && strcmp(line_text(1), "world") == 0);
+    assert(editor_length(&e) == 11 && e.line_length == 5);
+    /* Every non-printable byte value is ignored without any change. */
+    snapshot();
+    for (int i = 0; i < 256; ++i) {
+        if (i >= 32 && i <= 126) continue;
+        assert(key(i) == 0);
+        unchanged(EDITOR_DIAG_READY);
+    }
+    /* Empty lines only: Enter on an empty document. */
+    init(); key(KEY_ENTER); key(KEY_ENTER);
+    assert(e.line_count == 3 && editor_length(&e) == 2 && e.cy == 2);
+    assert(key(KEY_BACKSPACE) == 1 && e.line_count == 2 && e.cy == 1);
+    assert(key(KEY_UP) == 1 && key(KEY_DELETE) == 1 && e.line_count == 1);
+    assert(editor_length(&e) == 0);
+    /* init validation */
+    struct editor bad;
+    assert(editor_init(&bad, NULL, 10) == -1);
+    assert(editor_init(&bad, store, 0) == -1);
+    assert(editor_init(&bad, store, EDITOR_MAX_CAPACITY + 1UL) == -1);
+    /* load validation: invalid bytes and over-capacity leave the document. */
+    doc_begin(); doc_str("keep"); doc_str("me"); doc_end(); cursor(1, 1);
+    snapshot();
+    assert(editor_load(&e, "a\tb", 3) == -1); unchanged(EDITOR_DIAG_READY);
+    assert(editor_load(&e, "a\rb", 3) == -1); unchanged(EDITOR_DIAG_READY);
+    assert(editor_load(&e, "\x80", 1) == -1); unchanged(EDITOR_DIAG_READY);
+    assert(editor_goto(&e, 2, 0) == -1 && editor_goto(&e, 1, 3) == -1);
+    unchanged(EDITOR_DIAG_READY);
+    assert(editor_set_view(&e, 2, 0) == -1 && editor_set_view(&e, 0, 2) == -1);
+    unchanged(EDITOR_DIAG_READY);
+    assert(editor_load(&e, "", 0) == 0 && e.line_count == 1 && editor_length(&e) == 0);
+    assert(editor_load(&e, "\n", 1) == 0 && e.line_count == 2 && e.line_length == 0);
+    render_check();
+    puts("PASS M2.3 basics: empty, single/multi-line, no-op keys, init/load/goto/view validation");
 }
 
 static void split_tests(void) {
-    unsigned int n, p, i;
-    init();
-    key(KEY_ENTER);
-    assert(e.row_count == 2 && e.cy == 1 && e.cx == 0);
-    assert(e.rows[0].length == 0 && e.rows[1].length == 0);
-    /* Every split position for every length, with following rows already
-     * present. Includes lengths 0,1,79,80,81,255,256 and split start/end. */
-    for (n = 0; n <= 256; ++n) {
-        for (i = 0; i < n; ++i) reference[i] = (char)('a' + i % 26);
-        reference[n] = '\0';
+    unsigned int n, p, cases = 0;
+    for (n = 0; n <= 300; ++n) {
+        fill_reference(n, 'a');
         for (p = 0; p <= n; ++p) {
             init();
-            row(0, "before"); row(1, reference); row(2, "after1"); row(3, "after2");
-            e.row_count = 4;
+            doc_begin(); doc_str("before"); doc_str(reference); doc_str("after1");
+            doc_str("after2"); doc_end();
             cursor(1, p);
             assert(key(KEY_ENTER) == 1);
-            assert(e.row_count == 5 && e.cy == 2 && e.cx == 0 && e.coloff == 0);
-            assert(e.rows[1].length == p && e.rows[2].length == n - p);
-            assert(memcmp(e.rows[1].text, reference, p) == 0);
-            assert(strcmp(e.rows[2].text, reference + p) == 0);
-            assert(strcmp(e.rows[0].text, "before") == 0);
-            assert(strcmp(e.rows[3].text, "after1") == 0);
-            assert(strcmp(e.rows[4].text, "after2") == 0);
+            assert(e.line_count == 5 && e.cy == 2 && e.cx == 0 && e.coloff == 0);
+            assert(line_len(1) == p && line_len(2) == n - p);
+            assert(memcmp(line_text(1), reference, p) == 0);
+            assert(strcmp(line_text(2), reference + p) == 0);
+            assert(strcmp(line_text(0), "before") == 0);
+            assert(strcmp(line_text(3), "after1") == 0);
+            assert(strcmp(line_text(4), "after2") == 0);
+            ++cases;
         }
     }
+    /* Far more than 64 lines through Enter, with the view following. */
     init();
-    for (i = 1; i < 64; ++i) {
-        key('a' + (int)(i % 26));
-        key(KEY_ENTER);
+    for (unsigned int i = 1; i < 200; ++i) {
+        fast_key('a' + (int)(i % 26));
+        fast_key(KEY_ENTER);
     }
-    assert(e.row_count == 64 && e.cy == 63 && e.rowoff == 41);
-    /* Rejection at every row, not just at end. Preserve even unused bytes
-     * and offsets; diagnostic is the only permitted state change. */
-    for (i = 0; i < 64; ++i) {
-        cursor(i, e.rows[i].length);
-        e.diagnostic = EDITOR_DIAG_READY;
-        before = e;
-        assert(key(KEY_ENTER) == 1);
-        unchanged(EDITOR_DIAG_DOCUMENT_FULL);
-        assert(key(KEY_ENTER) == 0);
-        unchanged(EDITOR_DIAG_DOCUMENT_FULL);
-    }
-    key('Q'); /* Document full does not prohibit edits within a row. */
-    assert(e.rows[63].length == 1 && e.diagnostic == EDITOR_DIAG_READY);
-    init();
-    for (i = 0; i < 63; ++i) {
-        char label[16];
-        snprintf(label, sizeof(label), "row-%03u", i);
-        row(i, label);
-    }
-    e.row_count = 63;
-    cursor(0, 1);
-    key(KEY_ENTER); /* Shift through the very last available slot. */
-    assert(e.row_count == 64 && strcmp(e.rows[0].text, "r") == 0);
-    assert(strcmp(e.rows[1].text, "ow-000") == 0);
-    for (i = 2; i < 64; ++i) {
-        char label[16];
-        snprintf(label, sizeof(label), "row-%03u", i - 1);
-        assert(strcmp(e.rows[i].text, label) == 0);
-    }
-    puts("PASS splits: all lengths/positions, subsequent order, 64-row boundary and atomic rejections");
+    invariants(); render_check();
+    assert(e.line_count == 200 && e.cy == 199 && e.rowoff == 177);
+    assert(key(KEY_ENTER) == 1 && e.line_count == 201 && e.rowoff == 178);
+    printf("PASS M2.3 splits: %u length/position cases up to 300 bytes, 200+ lines and view\n", cases);
 }
 
 static void editing_tests(void) {
-    unsigned int n, p, i;
-    for (n = 0; n <= 256; ++n) {
+    unsigned int n, p, i, cases = 0;
+    for (n = 0; n <= 300; ++n) {
         for (p = 0; p <= n; ++p) {
             for (int op = 0; op < 3; ++op) {
                 init();
-                /* Exercise a nonzero current row and preserve its neighbours. */
-                row(0, "left"); row(2, "right"); e.row_count = 3;
-                for (i = 0; i < n; ++i) reference[i] = (char)('a' + i % 26);
-                reference[n] = '\0'; row(1, reference); cursor(1, p);
-                if (op == 0) {
-                    before = e;
-                    key('X');
-                    if (n == 256) {
-                        unchanged(EDITOR_DIAG_LINE_FULL);
-                        assert(key('X') == 0);
-                        unchanged(EDITOR_DIAG_LINE_FULL);
+                fill_reference(n, 'a');
+                doc_begin(); doc_str("left"); doc_str(reference); doc_str("right"); doc_end();
+                cursor(1, p);
+                ++cases;
+                if ((op == 1 && p == 0) || (op == 2 && p == n)) {
+                    assert(key(op == 1 ? KEY_BACKSPACE : KEY_DELETE) == 1);
+                    assert(e.line_count == 2 && e.cy == (op == 1 ? 0U : 1U));
+                    assert(e.cx == (op == 1 ? 4U : n));
+                    if (op == 1) {
+                        assert(memcmp(line_text(0), "left", 4) == 0);
+                        assert(strcmp(line_text(0) + 4, reference) == 0);
+                        assert(strcmp(line_text(1), "right") == 0);
                     } else {
-                        memmove(reference + p + 1, reference + p, n - p + 1);
-                        reference[p] = 'X';
-                        assert(e.cx == p + 1 && e.rows[1].length == n + 1);
+                        assert(strcmp(line_text(0), "left") == 0);
+                        assert(memcmp(line_text(1), reference, n) == 0);
+                        assert(strcmp(line_text(1) + n, "right") == 0);
                     }
+                    continue;
+                }
+                if (op == 0) {
+                    assert(key('X') == 1);
+                    memmove(reference + p + 1, reference + p, n - p + 1);
+                    reference[p] = 'X';
+                    assert(e.cx == p + 1 && e.line_length == n + 1);
                 } else if (op == 1) {
                     key(KEY_BACKSPACE);
-                    if (p) memmove(reference + p - 1, reference + p, n - p + 1);
-                    assert(e.cx == (p ? p - 1 : 0));
-                    assert(e.rows[1].length == n - (p != 0));
+                    memmove(reference + p - 1, reference + p, n - p + 1);
+                    assert(e.cx == p - 1 && e.line_length == n - 1);
                 } else {
                     key(KEY_DELETE);
-                    if (p < n) memmove(reference + p, reference + p + 1, n - p);
-                    assert(e.cx == p && e.rows[1].length == n - (p < n));
+                    memmove(reference + p, reference + p + 1, n - p);
+                    assert(e.cx == p && e.line_length == n - 1);
                 }
-                assert(strcmp(e.rows[1].text, reference) == 0);
-                assert(strcmp(e.rows[0].text, "left") == 0);
-                assert(strcmp(e.rows[2].text, "right") == 0);
+                assert(strcmp(line_text(1), reference) == 0);
+                assert(strcmp(line_text(0), "left") == 0);
+                assert(strcmp(line_text(2), "right") == 0);
             }
         }
     }
+    /* A line far longer than the old 256-byte limit, edited in the middle. */
     init();
-    for (i = 0; i < 256; ++i) key('a');
-    assert(e.cx == 256 && e.coloff == 177);
-    key('X'); key(KEY_BACKSPACE);
-    assert(e.rows[0].length == 255 && e.cx == 255 && e.coloff == 177);
-    key('X'); assert(e.cx == 256 && e.rows[0].text[255] == 'X');
+    for (i = 0; i < 1000; ++i) fast_key('a' + (int)(i % 26));
+    render_check();
+    assert(e.cx == 1000 && e.coloff == 921 && e.line_length == 1000);
     key(KEY_HOME); assert(e.cx == 0 && e.coloff == 0);
-    before = e;
+    snapshot();
     assert(key(KEY_LEFT) == 0 && key(KEY_BACKSPACE) == 0);
     unchanged(EDITOR_DIAG_READY);
-    for (i = 0; i < 256; ++i) key(KEY_RIGHT);
-    assert(e.cx == 256 && e.coloff == 177);
-    before = e;
+    for (i = 0; i < 500; ++i) fast_key(KEY_RIGHT);
+    render_check(); assert(e.cx == 500 && e.coloff == 421);
+    key('X'); key('Y'); key(KEY_BACKSPACE); key(KEY_DELETE);
+    assert(e.line_length == 1000 && e.cx == 501 && at(500) == 'X');
+    assert(at(501) == 'a' + 501 % 26 && at(499) == 'a' + 499 % 26);
+    key(KEY_END); assert(e.cx == 1000 && e.coloff == 921);
+    snapshot();
     assert(key(KEY_RIGHT) == 0 && key(KEY_DELETE) == 0);
     unchanged(EDITOR_DIAG_READY);
-    key(KEY_HOME); key(KEY_END); assert(e.cx == 256 && e.coloff == 177);
-    key(KEY_ENTER); before = e;
-    assert(key(KEY_LEFT) == 0 && key(KEY_BACKSPACE) == 0);
-    assert(key(KEY_DOWN) == 0);
-    unchanged(EDITOR_DIAG_READY);
-    assert(key(KEY_UP) == 1 && e.cy == 0 && e.cx == 0);
-    assert(key(KEY_DOWN) == 1 && e.cy == 1 && e.cx == 0);
-    unchanged(EDITOR_DIAG_READY);
-    key('q'); key('Q');
-    assert(strcmp(e.rows[1].text, "qQ") == 0);
-    for (i = 0; i < 256; ++i) {
-        if (i >= 32 && i <= 126) continue;
-        before = e; assert(key((int)i) == 0); unchanged(EDITOR_DIAG_READY);
-    }
-    puts("PASS editing: exhaustive insert/BS/Delete, full line, navigation, no joins or row crossing");
+    key(KEY_ENTER); assert(e.line_count == 2 && e.cx == 0 && e.coloff == 0);
+    assert(key(KEY_BACKSPACE) == 1 && e.line_count == 1 && e.cx == 1000);
+    printf("PASS M2.3 editing: %u insert/BS/Delete/boundary-join cases, 1000-byte line edits\n", cases);
 }
 
-static void expect_position(unsigned int cy, unsigned int cx,
-                            unsigned int rowoff, unsigned int coloff) {
+static void join_tests(void) {
+    static const unsigned int lengths[] = {0,1,79,80,81,255,256,257,1000,3000};
+    static const unsigned int positions[] = {0,1,22,62,98};
+    unsigned int cases = 0, rounds = 0;
+    static const struct { const char *left, *right, *joined; } basic[] = {
+        {"abc","de","abcde"}, {"","",""}, {"","abc","abc"}, {"abc","","abc"}
+    };
+    for (unsigned int i = 0; i < sizeof(basic) / sizeof(*basic); ++i)
+    for (unsigned int back = 0; back < 2; ++back) {
+        init(); doc_begin(); doc_str(basic[i].left); doc_str(basic[i].right); doc_end();
+        uint32_t boundary = (uint32_t)strlen(basic[i].left);
+        cursor(back, back ? 0 : boundary); render_check();
+        assert(key(back ? KEY_BACKSPACE : KEY_DELETE) == 1);
+        assert(e.line_count == 1 && e.cy == 0 && e.cx == boundary);
+        assert(strcmp(line_text(0), basic[i].joined) == 0);
+    }
+    for (unsigned int a = 0; a < sizeof(lengths) / sizeof(*lengths); ++a)
+    for (unsigned int b = 0; b < sizeof(lengths) / sizeof(*lengths); ++b)
+    for (unsigned int p = 0; p < sizeof(positions) / sizeof(*positions); ++p)
+    for (unsigned int back = 0; back < 2; ++back) {
+        unsigned int left = positions[p], alen = lengths[a], blen = lengths[b];
+        init(); doc_begin();
+        for (unsigned int r = 0; r < 100; ++r) {
+            unsigned int length = r == left ? alen : r == left + 1 ? blen : 40;
+            for (unsigned int x = 0; x < length; ++x) reference[x] = (char)(' ' + (r + x) % 95);
+            doc_add(reference, length);
+        }
+        doc_end();
+        cursor(left + back, back ? 0 : alen);
+        e.diagnostic = EDITOR_DIAG_DOCUMENT_FULL;
+        snapshot();
+        assert(key(back ? KEY_BACKSPACE : KEY_DELETE) == 1);
+        ++cases;
+        assert(e.line_count == 99 && e.cy == left && e.cx == alen);
+        assert(e.diagnostic == EDITOR_DIAG_READY);
+        assert(e.coloff == (back ? (alen >= 80 ? alen - 79 : 0) : before.coloff));
+        assert(e.rowoff == (before.rowoff > left ? left : before.rowoff));
+        assert(e.line_length == alen + blen);
+        /* Logical text equals the old one with exactly one separator removed. */
+        uint32_t removed = before.line_start + (back ? 0 : before.line_length) - (back ? 1U : 0U);
+        assert(before_text[removed] == '\n' && editor_length(&e) == before_length - 1U);
+        for (uint32_t x = 0; x < before_length - 1U; x += 997U)
+            assert(at(x) == before_text[x < removed ? x : x + 1U]);
+        { uint32_t last = before_length - 2U; /* last byte of the joined text */
+          assert(at(last) == before_text[last < removed ? last : last + 1U]); }
+        /* Enter at the joining boundary is the inverse. */
+        assert(key(KEY_ENTER) == 1 && e.line_count == 100);
+        assert(line_len(left) == alen && line_len(left + 1) == blen);
+        assert(same_text());
+    }
+    /* Every split position, both inverses, up to 300 bytes. */
+    for (unsigned int n = 0; n <= 300; ++n)
+    for (unsigned int split = 0; split <= n; ++split)
+    for (unsigned int back = 0; back < 2; ++back) {
+        init(); fill_reference(n, 'a');
+        doc_begin(); doc_str(reference); doc_str("tail"); doc_end(); cursor(0, split);
+        assert(editor_key(&e, KEY_ENTER) == 1); invariants();
+        if (!back) {
+            assert(editor_key(&e, KEY_UP) == 1); invariants();
+            assert(editor_key(&e, KEY_END) >= 0); invariants();
+        }
+        assert(editor_key(&e, back ? KEY_BACKSPACE : KEY_DELETE) == 1); invariants();
+        assert(e.line_count == 2 && e.cy == 0 && e.cx == split);
+        assert(strcmp(line_text(0), reference) == 0 && strcmp(line_text(1), "tail") == 0);
+        if (split == 0 || split == n) render_check();
+        ++rounds;
+    }
+    /* Explicit viewport fixtures; offsets need not compact. */
+    static const struct { unsigned int left, back, ro, co, len, out_ro, out_co; } views[] = {
+        {22,1,23,0,3,22,0}, {22,1,1,0,3,1,0}, {62,1,41,0,3,41,0},
+        {22,0,0,0,3,0,0}, {0,0,0,60,128,0,60}
+    };
+    for (unsigned int i = 0; i < sizeof(views) / sizeof(*views); ++i) {
+        init(); doc_begin();
+        for (unsigned int r = 0; r < 64; ++r) {
+            if (r == views[i].left) {
+                memset(reference, 'a', views[i].len); doc_add(reference, views[i].len);
+            } else if (r == views[i].left + 1) doc_str("b");
+            else doc_str("");
+        }
+        doc_end();
+        cursor(views[i].left + views[i].back, views[i].back ? 0 : views[i].len);
+        assert(editor_set_view(&e, views[i].ro, views[i].co) == 0);
+        invariants(); render_check();
+        assert(key(views[i].back ? KEY_BACKSPACE : KEY_DELETE) == 1);
+        assert(e.cy == views[i].left && e.cx == views[i].len);
+        assert(e.rowoff == views[i].out_ro && e.coloff == views[i].out_co);
+    }
+    init(); e.diagnostic = EDITOR_DIAG_DOCUMENT_FULL; snapshot();
+    assert(key(KEY_BACKSPACE) == 0 && key(KEY_DELETE) == 0);
+    unchanged(EDITOR_DIAG_DOCUMENT_FULL);
+    printf("PASS M2.3 joins: %u length/direction/position cases, %u split/join round trips, viewport fixtures\n", cases, rounds);
+}
+
+static void expect_position(uint32_t cy, uint32_t cx, uint32_t rowoff, uint32_t coloff) {
     assert(e.cy == cy && e.cx == cx && e.rowoff == rowoff && e.coloff == coloff);
 }
 
-static void navigation(int k, unsigned int cy, unsigned int cx,
-                       unsigned int rowoff, unsigned int coloff) {
-    before = e;
+static void navigation(int k, uint32_t cy, uint32_t cx, uint32_t rowoff, uint32_t coloff) {
+    snapshot();
     assert(key(k) == 1);
     expect_position(cy, cx, rowoff, coloff);
-    assert(e.row_count == before.row_count);
-    assert(memcmp(e.rows, before.rows, sizeof(e.rows)) == 0);
+    assert(e.line_count == before.line_count && same_text());
     assert(e.diagnostic == EDITOR_DIAG_READY);
 }
 
 static void navigation_noop(int k) {
-    before = e;
+    snapshot();
     for (unsigned int i = 0; i < 10; ++i) {
         assert(key(k) == 0); /* Main must not redraw for this return value. */
         unchanged(before.diagnostic);
@@ -461,77 +645,62 @@ static void navigation_noop(int k) {
 
 static void navigation_tests(void) {
     unsigned int i, p, from, to;
-    const unsigned int lengths[] = {0,1,79,80,81,255,256};
+    const unsigned int lengths[] = {0,1,79,80,81,255,256,257,600};
     init();
-    navigation_noop(KEY_UP);
-    navigation_noop(KEY_DOWN);
+    navigation_noop(KEY_UP); navigation_noop(KEY_DOWN);
     e.diagnostic = EDITOR_DIAG_DOCUMENT_FULL;
     navigation_noop(KEY_UP); navigation_noop(KEY_DOWN);
 
-    /* Equal lengths and diagnostic reset on an actual movement. */
-    init(); row(0, "abcd"); row(1, "efgh"); e.row_count = 2;
-    cursor(0, 3); e.diagnostic = EDITOR_DIAG_LINE_FULL;
+    init(); doc_begin(); doc_str("abcd"); doc_str("efgh"); doc_end();
+    cursor(0, 3); e.diagnostic = EDITOR_DIAG_DOCUMENT_FULL;
     navigation(KEY_DOWN, 1, 3, 0, 0);
     navigation_noop(KEY_DOWN);
     navigation(KEY_UP, 0, 3, 0, 0);
     navigation_noop(KEY_UP);
 
     /* Long -> short -> empty -> short -> long: no preferred column. */
-    init();
-    for (i = 0; i < 256; ++i) reference[i] = 'a';
-    reference[256] = '\0';
-    row(0, reference); row(1, "xy"); row(2, ""); e.row_count = 3;
-    cursor(0, 256);
+    init(); memset(reference, 'a', 600);
+    doc_begin(); doc_add(reference, 600); doc_str("xy"); doc_str(""); doc_end();
+    cursor(0, 600);
     navigation(KEY_DOWN, 1, 2, 0, 2);
     navigation(KEY_DOWN, 2, 0, 0, 0);
     navigation(KEY_UP, 1, 0, 0, 0);
     assert(key(KEY_END) == 1); expect_position(1, 2, 0, 0);
     navigation(KEY_UP, 0, 2, 0, 0);
-    assert(key(KEY_END) == 1); expect_position(0, 256, 0, 177);
+    assert(key(KEY_END) == 1); expect_position(0, 600, 0, 521);
     assert(key(KEY_HOME) == 1); expect_position(0, 0, 0, 0);
-    navigation(KEY_DOWN, 1, 0, 0, 0);
-    assert(key(KEY_END) == 1); expect_position(1, 2, 0, 0);
-    assert(key(KEY_HOME) == 1); expect_position(1, 0, 0, 0);
 
-    /* Every column at selected length boundaries, in both directions.
-     * Check exact offsets and the entire unchanged document. */
-    for (from = 0; from < sizeof(lengths)/sizeof(*lengths); ++from) {
-        for (to = 0; to < sizeof(lengths)/sizeof(*lengths); ++to) {
-            for (p = 0; p <= lengths[from]; ++p) {
-                unsigned int x = p < lengths[to] ? p : lengths[to];
-                unsigned int off = p >= 80 ? p - 79 : 0;
-                unsigned int after_off = x < off ? x : off;
-                init();
-                reference[lengths[from]] = '\0';
-                for (i = 0; i < lengths[from]; ++i) reference[i] = 'a';
-                row(0, reference);
-                reference[lengths[to]] = '\0';
-                for (i = 0; i < lengths[to]; ++i) reference[i] = 'b';
-                row(1, reference); e.row_count = 2;
-                cursor(0, p);
-                navigation(KEY_DOWN, 1, x, 0, after_off);
-                navigation(KEY_UP, 0, x, 0, after_off);
-                /* Up itself must clamp too, not only the Down case. */
-                row(0, e.rows[1].text);
-                reference[lengths[from]] = '\0';
-                for (i = 0; i < lengths[from]; ++i) reference[i] = 'a';
-                row(1, reference); cursor(1, p);
-                navigation(KEY_UP, 0, x, 0, after_off);
-            }
-        }
+    for (from = 0; from < sizeof(lengths)/sizeof(*lengths); ++from)
+    for (to = 0; to < sizeof(lengths)/sizeof(*lengths); ++to)
+    for (p = 0; p <= lengths[from]; p += lengths[from] > 300 ? 7U : 1U) {
+        unsigned int x = p < lengths[to] ? p : lengths[to];
+        unsigned int off = p >= 80 ? p - 79 : 0;
+        unsigned int after_off = x < off ? x : off;
+        init();
+        memset(reference, 'a', lengths[from]);
+        memset(reference + lengths[from], 'b', lengths[to]);
+        doc_begin(); doc_add(reference, lengths[from]);
+        doc_add(reference + lengths[from], lengths[to]); doc_end();
+        cursor(0, p);
+        navigation(KEY_DOWN, 1, x, 0, after_off);
+        navigation(KEY_UP, 0, x, 0, after_off);
+        doc_begin(); doc_add(reference + lengths[from], lengths[to]);
+        doc_add(reference, lengths[from]); doc_end();
+        cursor(1, p);
+        navigation(KEY_UP, 0, x, 0, after_off);
     }
 
-    init();
-    for (i = 0; i < 64; ++i) row(i, "abc");
-    e.row_count = 64; cursor(0, 2);
-    for (i = 1; i < 64; ++i)
+    /* Scroll through 300 lines (well beyond the former 64-line limit). */
+    init(); doc_begin();
+    for (i = 0; i < 300; ++i) doc_str("abc");
+    doc_end(); cursor(0, 2);
+    for (i = 1; i < 300; ++i)
         navigation(KEY_DOWN, i, 2, i >= 23 ? i - 22 : 0, 0);
-    expect_position(63, 2, 41, 0);
-    e.diagnostic = EDITOR_DIAG_DOCUMENT_FULL;
+    expect_position(299, 2, 277, 0);
     navigation_noop(KEY_DOWN);
-    for (i = 63; i > 0; --i) {
+    for (i = 299; i > 0; --i) {
         unsigned int y = i - 1;
-        navigation(KEY_UP, y, 2, y < 41 ? y : 41, 0);
+        navigation(KEY_UP, y, 2, y < 277 ? y : 277, 0);
     }
     expect_position(0, 2, 0, 0);
     navigation_noop(KEY_UP);
@@ -544,12 +713,8 @@ static void navigation_tests(void) {
     navigation(KEY_DOWN, 1, 2, 0, 2);
     key(KEY_ENTER); expect_position(2, 0, 0, 0);
     navigation(KEY_UP, 1, 0, 0, 0);
-    key('X'); assert(strcmp(e.rows[1].text, "Xxy") == 0);
-    /* Fill by splitting at a row with successors, then reject atomically. */
-    while (e.row_count < 64) key(KEY_ENTER);
-    before = e; assert(key(KEY_ENTER) == 1); unchanged(EDITOR_DIAG_DOCUMENT_FULL);
-    assert(key(KEY_ENTER) == 0); unchanged(EDITOR_DIAG_DOCUMENT_FULL);
-    puts("PASS B1.2 navigation: Up/Down, clamping, no preferred column, 23x80 viewport, boundaries and split regression");
+    key('X'); assert(strcmp(line_text(1), "Xxy") == 0);
+    puts("PASS M2.3 navigation: Up/Down clamping, no preferred column, 23x80 view, 300-line scroll");
 }
 
 static void interpreter_tests(void) {
@@ -581,89 +746,100 @@ static void interpreter_tests(void) {
     puts("PASS ANSI model: strict grammar/ranges, ED/EL/SGR/visibility and pending-wrap/scroll detection");
 }
 
+/* 64 lines x 256 printable bytes; cursor (22,79); DOCUMENT FULL shown.
+ * F3: 23 visible rows of 80 bytes = 143 RX services per frame. M2.3-RXFIX1
+ * adds floor(256/16) = 16 line-scan services for each of the 22 non-cursor
+ * rows (find_eol over the whole row): 143 + 352 = 495. M2.3-RXFIX3 adds one
+ * service per document row after its prefix (B1: 23), one after the line
+ * scan of every non-cursor row (B2: 22) and one inside the status line (A):
+ * 495 + 46 = 541 (FULL_FRAME_SESSIONS). */
+#define FULL_FRAME_SESSIONS 541
 static void full_fixture(void) {
-    init();
+    init(); doc_begin();
     for (unsigned int r = 0; r < 64; ++r) {
         for (unsigned int x = 0; x < 256; ++x)
             reference[x] = (char)('!' + (r * 7U + x) % 94U);
-        reference[256] = '\0';
-        row(r, reference);
+        doc_add(reference, 256);
     }
-    e.row_count = 64;
-    cursor(22, 79); /* Final CUP has two digits in both coordinates. */
+    doc_end();
+    cursor(22, 79);
     e.diagnostic = EDITOR_DIAG_DOCUMENT_FULL;
 }
 
+static unsigned int full_fixture_frame(void) {
+    full_fixture(); render_check();
+    return output_length;
+}
+
 static void renderer_tests(void) {
-    const unsigned int counts[] = {1,5,23,24,64};
-    const unsigned int lengths[] = {0,1,79,80,81,256};
+    const unsigned int counts[] = {1,5,23,24,64,100};
+    const unsigned int lengths[] = {0,1,79,80,81,256,300};
     const unsigned int offsets[] = {0,1,6,177};
-    const unsigned int row_offsets[] = {0,1,41};
+    const unsigned int row_offsets[] = {0,1,41,77};
     reset_io(); assert(terminal_open() == 0); init(); render_check();
-    row(0, "short row"); cursor(0, 4); render_check();
-    for (unsigned int a = 0; a < sizeof(counts)/sizeof(*counts); ++a) {
-        init();
-        for (unsigned int r = 0; r < counts[a]; ++r) {
-            unsigned int length = lengths[r % 6];
-            for (unsigned int x = 0; x < length; ++x)
-                reference[x] = (char)('A' + (r + x) % 26);
-            reference[length] = '\0'; row(r, reference);
-        }
-        e.row_count = (uint16_t)counts[a];
-        for (unsigned int b = 0; b < 3; ++b) {
-            if (row_offsets[b] >= counts[a]) continue;
-            for (unsigned int edge = 0; edge < 2; ++edge) {
-                unsigned int y = row_offsets[b];
-                if (edge) {
-                    y += 22;
-                    if (y >= counts[a]) y = counts[a] - 1;
-                }
-                /* Current row must accommodate the requested cursor/offset;
-                 * neighbours retain short, empty and long rows. */
-                for (unsigned int x = 0; x < 256; ++x) reference[x] = 'x';
-                reference[256] = '\0'; row(y, reference);
-                for (unsigned int c = 0; c < 4; ++c) {
-                    cursor(y, offsets[c] + 79);
-                    e.coloff = (uint16_t)offsets[c];
-                    e.rowoff = (uint16_t)row_offsets[b];
-                    invariants(); render_check();
-                }
+    doc_begin(); doc_str("short row"); doc_end(); cursor(0, 4); render_check();
+    for (unsigned int a = 0; a < sizeof(counts)/sizeof(*counts); ++a)
+    for (unsigned int b = 0; b < sizeof(row_offsets)/sizeof(*row_offsets); ++b) {
+        if (row_offsets[b] >= counts[a]) continue;
+        for (unsigned int edge = 0; edge < 2; ++edge) {
+            unsigned int y = row_offsets[b];
+            if (edge) { y += 22; if (y >= counts[a]) y = counts[a] - 1; }
+            init(); doc_begin();
+            for (unsigned int r = 0; r < counts[a]; ++r) {
+                unsigned int length = r == y ? 256U : lengths[r % 7];
+                for (unsigned int x = 0; x < length; ++x)
+                    reference[x] = (char)(r == y ? 'x' : 'A' + (r + x) % 26);
+                doc_add(reference, length);
+            }
+            doc_end();
+            for (unsigned int c = 0; c < 4; ++c) {
+                cursor(y, offsets[c] + 79);
+                assert(editor_set_view(&e, row_offsets[b], offsets[c]) == 0);
+                render_check();
             }
         }
     }
-    full_fixture(); render_check();
-    assert(output_length == 2247); /* Achievable exact upper bound. */
-    /* All three diagnostics and shorter subsequent statuses clear stale text. */
-    e.diagnostic = EDITOR_DIAG_LINE_FULL; render_check();
+    unsigned int full = full_fixture_frame();
+    assert(full <= EDITOR_FRAME_BOUND);
     e.diagnostic = EDITOR_DIAG_READY; render_check();
-    for (int chunk = 1; chunk <= 3; ++chunk) {
-        partial = chunk; render_check();
-    }
+    for (int chunk = 1; chunk <= 3; ++chunk) { partial = chunk; render_check(); }
     partial = 0;
     for (unsigned int i = 0; i < 100; ++i) render_check(); /* No accumulating capture overflow. */
-    row(22, "abc"); cursor(22, 3); render_check();
-    editor_init(&e); invariants(); render_check(); /* Previously occupied rows become blank. */
+    cursor(22, 3); render_check();
+    init(); render_check(); /* Previously occupied rows become blank. */
     memset(screen.cells[24], '!', 80); render_check(); /* Persistent warning restored. */
-    /* Bad neighbouring rows are found after part of the frame is assembled,
-     * yet no bytes of that frame may be transmitted. */
-    full_fixture();
-    e.rows[10].length = 257;
-    output_length = 0; int old_writes = writes;
-    assert(editor_render(&e) == -1 && writes == old_writes && output_length == 0);
-    e.rows[10].length = 1; e.rows[10].text[0] = 27; e.rows[10].text[1] = '\0';
-    assert(editor_render(&e) == -1 && writes == old_writes);
-    e.rows[10].text[0] = 'a'; e.rows[10].text[1] = 'x';
-    assert(editor_render(&e) == -1 && writes == old_writes);
+    /* A corrupt byte in a later visible row is found after part of the frame
+     * is assembled, yet no bytes of that frame may be transmitted. */
+    for (int bad = 0; bad < 3; ++bad) {
+        static const char values[] = {27, 0, (char)200};
+        full_fixture();
+        uint32_t target = line_start_of(10) + 5U;
+        uint32_t physical = target < e.gap_start ? target : target + (e.gap_end - e.gap_start);
+        char saved = e.text[physical];
+        e.text[physical] = values[bad];
+        output_length = 0; int old_writes = writes;
+        assert(editor_render(&e) == -1 && writes == old_writes && output_length == 0);
+        e.text[physical] = saved;
+    }
+    /* Inconsistent cached state is rejected before any output. */
+    full_fixture(); snapshot();
+    e.line_start += 1U;
+    { int old_writes = writes; assert(editor_render(&e) == -1 && writes == old_writes); }
+    assert(editor_check(&e) == -1);
+    e = before;
+    assert(editor_check(&e) == 0);
     assert(terminal_close(0) == 0);
-    puts("PASS B1.3a renderer: all 2000 cells, viewport boundaries, stale text, 2247-byte max, partial writes and atomic assembly errors");
+    printf("PASS M2.3 renderer: all 2000 cells, viewport boundaries, %u-byte fixture frame, atomic assembly errors\n", full);
 }
 
 static void renderer_failure_tests(void) {
-    const int cutoffs[] = {1,2,8,12,25,2246,2247};
-    full_fixture();
+    unsigned int full;
+    reset_io(); assert(terminal_open() == 0); full = full_fixture_frame();
+    assert(terminal_close(0) == 0);
+    const unsigned int cutoffs[] = {1,2,8,12,25,full - 1U,full};
     for (unsigned int i = 0; i < sizeof(cutoffs)/sizeof(*cutoffs); ++i) {
         reset_io(); assert(terminal_open() == 0);
-        model_output = 1; partial = 1; fail_write = cutoffs[i];
+        model_output = 1; partial = 1; fail_write = (int)cutoffs[i];
         assert(editor_render(&e) == -1);
         /* Cleanup's new ESC cancels a possibly interrupted CSI prefix. */
         assert(terminal_close(1) == 1 && restores == 1 && unbinds == 1);
@@ -677,6 +853,253 @@ static void renderer_failure_tests(void) {
     assert(!screen.visible); /* Cannot guarantee visibility when every send fails. */
     assert(writes == 4); /* Failed frame plus all three cleanup write attempts. */
     puts("PASS renderer failures: interrupted CSI, zero writes, restore/unbind and best-effort cursor cleanup");
+}
+
+/* ---- capacity, large documents, gap moves and integrity ----------------- */
+
+static void capacity_tests(void) {
+    reset_io(); assert(terminal_open() == 0);
+    /* Exactly 131072 bytes via load; one more byte is refused atomically. */
+    init();
+    for (uint32_t i = 0; i < EDITOR_CAPACITY; ++i)
+        build[i] = (i % 100U) == 99U ? '\n' : (char)('a' + i % 26U);
+    assert(editor_load(&e, build, EDITOR_CAPACITY) == 0);
+    invariants();
+    assert(editor_length(&e) == EDITOR_CAPACITY && e.line_count == 1U + EDITOR_CAPACITY / 100U);
+    snapshot();
+    assert(editor_load(&e, build, EDITOR_CAPACITY + 1U) == -1);
+    unchanged(EDITOR_DIAG_READY);
+    /* Full: printable and Enter rejected at start, middle and end. */
+    const uint32_t lines[] = {0, 600, e.line_count - 1U};
+    for (unsigned int i = 0; i < 3; ++i) {
+        cursor(lines[i], line_len(lines[i]) / 2U);
+        e.diagnostic = EDITOR_DIAG_READY;
+        snapshot();
+        assert(key('Z') == 1); unchanged(EDITOR_DIAG_DOCUMENT_FULL);
+        assert(key('Z') == 0); unchanged(EDITOR_DIAG_DOCUMENT_FULL);
+        assert(key(KEY_ENTER) == 0); unchanged(EDITOR_DIAG_DOCUMENT_FULL);
+        /* Navigation and deletion still work; freeing space re-enables input. */
+        assert(key(KEY_LEFT) == 1 && e.diagnostic == EDITOR_DIAG_READY);
+        assert(key(KEY_RIGHT) == 1);
+        assert(key(KEY_BACKSPACE) == 1 && editor_length(&e) == EDITOR_CAPACITY - 1U);
+        assert(key('Q') == 1 && editor_length(&e) == EDITOR_CAPACITY);
+        assert(at(e.line_start + e.cx - 1U) == 'Q');
+        assert(key('Q') == 1 && e.diagnostic == EDITOR_DIAG_DOCUMENT_FULL);
+        assert(key(KEY_DELETE) >= 0 && key(KEY_ENTER) == 1);
+        assert(editor_length(&e) == EDITOR_CAPACITY);
+    }
+    /* Just below capacity: CAP-1 then exactly one more byte, then refusal. */
+    assert(editor_load(&e, build, EDITOR_CAPACITY - 1U) == 0);
+    cursor(5, 3);
+    assert(key(KEY_ENTER) == 1 && editor_length(&e) == EDITOR_CAPACITY);
+    snapshot();
+    assert(key(KEY_ENTER) == 1); unchanged(EDITOR_DIAG_DOCUMENT_FULL);
+    /* Typing a whole 128 KiB document from empty, mixed lines. */
+    init();
+    for (uint32_t i = 0; i < EDITOR_CAPACITY; ++i)
+        assert(fast_key(i % 61U == 60U ? KEY_ENTER : 'A' + (int)(i % 26U)) == 1);
+    invariants(); render_check();
+    assert(editor_length(&e) == EDITOR_CAPACITY && e.line_count == 1U + EDITOR_CAPACITY / 61U);
+    for (uint32_t i = 0; i < EDITOR_CAPACITY; i += 4093U)
+        assert(at(i) == (i % 61U == 60U ? '\n' : (char)('A' + i % 26U)));
+    assert(fast_key('x') == 1 && e.diagnostic == EDITOR_DIAG_DOCUMENT_FULL);
+    render_check();
+    /* Tiny capacities: every boundary is reached quickly and exhaustively. */
+    static char tiny[8];
+    for (uint32_t cap = 1; cap <= 8; ++cap) {
+        init_capacity(tiny, cap);
+        for (uint32_t i = 0; i < cap; ++i) assert(key(i % 3U == 2U ? KEY_ENTER : 'a') == 1);
+        snapshot();
+        assert(key('b') == 1); unchanged(EDITOR_DIAG_DOCUMENT_FULL);
+        assert(key(KEY_ENTER) == 0); unchanged(EDITOR_DIAG_DOCUMENT_FULL);
+        assert(key(KEY_BACKSPACE) == 1 && key('b') == 1);
+        assert(editor_length(&e) == cap);
+    }
+    assert(terminal_close(0) == 0);
+    puts("PASS M2.3 capacity: exactly 131072 bytes, CAP-1, atomic refusal of insert/Enter, free-and-reinsert, typing 128 KiB");
+}
+
+static void large_document_tests(void) {
+    reset_io(); assert(terminal_open() == 0);
+    /* 1000 lines typed, then random access by goto and edits at both ends. */
+    init();
+    for (unsigned int i = 0; i < 1000; ++i) {
+        char label[16];
+        int n = snprintf(label, sizeof(label), "line %u", i);
+        for (int j = 0; j < n; ++j) fast_key(label[j]);
+        if (i != 999) fast_key(KEY_ENTER);
+    }
+    invariants(); render_check();
+    assert(e.line_count == 1000 && strcmp(line_text(777), "line 777") == 0);
+    cursor(0, 0); render_check(); key('#');
+    cursor(999, 8); render_check(); key('#');
+    cursor(500, 4); key(KEY_DELETE); key(KEY_ENTER); /* "line 500" -> "line" / "500" */
+    assert(e.line_count == 1001 && strcmp(line_text(0), "#line 0") == 0);
+    assert(strcmp(line_text(500), "line") == 0 && strcmp(line_text(501), "500") == 0);
+    assert(strcmp(line_text(502), "line 501") == 0 && strcmp(line_text(1000), "line 999#") == 0);
+    /* One 128 KiB-1 line: long scans and gap moves service RX. */
+    init();
+    memset(build, 'q', EDITOR_CAPACITY - 1U);
+    assert(editor_load(&e, build, EDITOR_CAPACITY - 1U) == 0);
+    cursor(0, 70000); render_check();
+    unsigned int sessions = (unsigned int)poll_sessions;
+    assert(key('M') == 1); /* gap moves from the end to 70000 */
+    assert((unsigned int)poll_sessions > sessions + 50U);
+    assert(at(70000) == 'M' && editor_length(&e) == EDITOR_CAPACITY);
+    key(KEY_HOME); key(KEY_DELETE); key(KEY_END); key(KEY_BACKSPACE);
+    assert(e.line_length == EDITOR_CAPACITY - 2U && at(69999) == 'M');
+    /* Up/Down across a huge line: line 1 is the huge one. */
+    memset(model, 'q', 100000); /* separate source: doc_* writes into build */
+    init(); doc_begin(); doc_str("top");
+    doc_add(model, 100000); doc_str("end"); doc_end();
+    cursor(2, 3); render_check();
+    assert(key(KEY_UP) == 1 && e.cx == 3 && e.line_length == 100000);
+    assert(key(KEY_UP) == 1 && e.cy == 0);
+    assert(key(KEY_DOWN) == 1 && key(KEY_DOWN) == 1 && e.cy == 2);
+    /* An RX failure during a long gap move: -1, logical text unchanged. */
+    init(); assert(editor_load(&e, model, 60000) == 0); /* 60000 x 'q' */
+    cursor(0, 60000); key('E');
+    cursor(0, 0); snapshot();
+    rx_failure = -1;
+    assert(editor_key(&e, 'S') == -1);
+    rx_failure = 0;
+    assert(same_text() && e.cx == 0 && editor_check(&e) == 0);
+    assert(terminal_close(1) == 1);
+    /* 7-digit status numbers at the maximum supported capacity. */
+    static char huge[EDITOR_MAX_CAPACITY];
+    reset_io(); assert(terminal_open() == 0);
+    init_capacity(huge, EDITOR_MAX_CAPACITY);
+    static char big_doc[2000000];
+    memset(big_doc, '\n', 999999); memset(big_doc + 999999, 'x', 1000000);
+    assert(editor_load(&e, big_doc, 1999999) == 0);
+    assert(e.line_count == 1000000);
+    assert(editor_goto(&e, 999999, 1000000) == 0);
+    render_check();
+    assert(output_length <= EDITOR_FRAME_BOUND);
+    assert(strstr(output, "Row 1000000/1000000 Col 1000000/1000000 Used 1999999/8388608 | READY"));
+    assert(terminal_close(0) == 0);
+    puts("PASS M2.3 large documents: 1000 lines, 128 KiB single line, huge-line Up/Down, RX service in gap moves, 7-digit status");
+}
+
+/* Reference model: flat text plus (line, column) cursor (declared above). */
+
+static uint32_t model_line_start(uint32_t line) {
+    uint32_t i = 0;
+    while (line) { assert(i < model_length); if (model[i++] == '\n') --line; }
+    return i;
+}
+
+static uint32_t model_line_len(uint32_t start) {
+    uint32_t n = 0;
+    while (start + n < model_length && model[start + n] != '\n') ++n;
+    return n;
+}
+
+static void integrity_tests(void) {
+    uint32_t seed = 12345, cy = 0, cx = 0, lines = 1, ops = 0;
+    reset_io(); assert(terminal_open() == 0);
+    static char small_store[6000];
+    init_capacity(small_store, sizeof(small_store));
+    model_length = 0;
+    for (unsigned int step = 0; step < 60000; ++step) {
+        seed = seed * 1103515245U + 12345U;
+        unsigned int r = (seed >> 16) % 100U;
+        int k;
+        if (r < 45) k = ' ' + (int)((seed >> 8) % 95U);
+        else if (r < 52) k = KEY_ENTER;
+        else if (r < 62) k = KEY_BACKSPACE;
+        else if (r < 70) k = KEY_DELETE;
+        else if (r < 77) k = KEY_UP;
+        else if (r < 84) k = KEY_DOWN;
+        else if (r < 90) k = KEY_LEFT;
+        else if (r < 95) k = KEY_RIGHT;
+        else if (r < 97) k = KEY_HOME;
+        else k = KEY_END;
+        /* Apply to the model. */
+        uint32_t start = model_line_start(cy), len = model_line_len(start), pos = start + cx;
+        int full = model_length == sizeof(small_store);
+        if ((k >= 32 && k <= 126) || k == KEY_ENTER) {
+            if (!full) {
+                memmove(model + pos + 1, model + pos, model_length - pos);
+                model[pos] = k == KEY_ENTER ? '\n' : (char)k;
+                ++model_length;
+                if (k == KEY_ENTER) { ++cy; cx = 0; ++lines; } else ++cx;
+            }
+        } else if (k == KEY_BACKSPACE) {
+            if (cx || cy) {
+                if (!cx) { uint32_t ps = model_line_start(cy - 1U); cx = model_line_len(ps); --cy; --lines; }
+                else --cx;
+                memmove(model + pos - 1, model + pos, model_length - pos);
+                --model_length;
+            }
+        } else if (k == KEY_DELETE) {
+            if (cx < len || cy + 1U < lines) {
+                if (cx == len) --lines;
+                memmove(model + pos, model + pos + 1, model_length - pos - 1U);
+                --model_length;
+            }
+        } else if (k == KEY_UP) {
+            if (cy) { --cy; uint32_t l = model_line_len(model_line_start(cy)); if (cx > l) cx = l; }
+        } else if (k == KEY_DOWN) {
+            if (cy + 1U < lines) { ++cy; uint32_t l = model_line_len(model_line_start(cy)); if (cx > l) cx = l; }
+        } else if (k == KEY_LEFT) { if (cx) --cx; }
+        else if (k == KEY_RIGHT) { if (cx < len) ++cx; }
+        else if (k == KEY_HOME) cx = 0;
+        else cx = len;
+        assert(editor_key(&e, k) >= 0);
+        ++ops;
+        assert(e.cy == cy && e.cx == cx && e.line_count == lines);
+        assert(editor_length(&e) == model_length);
+        if (step % 97U == 0) {
+            invariants();
+            for (uint32_t i = 0; i < model_length; ++i) assert(at(i) == model[i]);
+        }
+        if (step % 1999U == 0) render_check();
+    }
+    invariants();
+    for (uint32_t i = 0; i < model_length; ++i) assert(at(i) == model[i]);
+    assert(terminal_close(0) == 0);
+    printf("PASS M2.3 integrity: %u random edits against a flat reference model (6000-byte capacity, full/empty transitions)\n", ops);
+}
+
+static void gap_stress_tests(void) {
+    reset_io(); assert(terminal_open() == 0);
+    /* Edits alternating between far-apart positions in a ~128 KiB document. */
+    init();
+    for (uint32_t i = 0; i < EDITOR_CAPACITY - 2000U; ++i)
+        build[i] = (i % 128U) == 127U ? '\n' : (char)('a' + i % 26U);
+    assert(editor_load(&e, build, EDITOR_CAPACITY - 2000U) == 0);
+    memcpy(model, build, EDITOR_CAPACITY - 2000U);
+    model_length = EDITOR_CAPACITY - 2000U;
+    uint32_t seed = 777;
+    for (unsigned int step = 0; step < 400; ++step) {
+        seed = seed * 1103515245U + 12345U;
+        uint32_t line = (seed >> 8) % e.line_count;
+        uint32_t start = model_line_start(line), len = model_line_len(start);
+        uint32_t column = len ? (seed >> 4) % (len + 1U) : 0;
+        assert(editor_goto(&e, line, column) == 0);
+        uint32_t pos = start + column;
+        if (step % 2U == 0) {
+            if (model_length < EDITOR_CAPACITY) {
+                memmove(model + pos + 1, model + pos, model_length - pos);
+                model[pos] = '*'; ++model_length;
+            }
+            assert(editor_key(&e, '*') >= 0);
+        } else if (column < len) {
+            memmove(model + pos, model + pos + 1, model_length - pos - 1U);
+            --model_length;
+            assert(editor_key(&e, KEY_DELETE) == 1);
+        }
+        assert(editor_length(&e) == model_length);
+        if (step % 50U == 0) {
+            invariants(); render_check();
+            for (uint32_t i = 0; i < model_length; ++i) assert(at(i) == model[i]);
+        }
+    }
+    invariants();
+    for (uint32_t i = 0; i < model_length; ++i) assert(at(i) == model[i]);
+    assert(terminal_close(0) == 0);
+    puts("PASS M2.3 gap stress: 400 far-apart edits in a 126 KiB document match the reference model");
 }
 
 static void parser_case(const int *bytes, unsigned int count,
@@ -705,16 +1128,16 @@ static void parser_tests(void) {
     const int cr[] = {13}, lf[] = {10}, crlf[] = {13,10};
     const int delayed[] = {13,-1,10}, twice[] = {13,10,13,10};
     const int enter[] = {KEY_ENTER}, two[] = {KEY_ENTER,KEY_ENTER};
-    PARSE(cr, enter); assert(e.row_count == 2);
-    parser_case(lf, 1, NULL, 0); assert(e.row_count == 1);
-    PARSE(crlf, enter); assert(e.row_count == 2);
-    PARSE(delayed, enter); assert(e.row_count == 2);
-    PARSE(twice, two); assert(e.row_count == 3);
+    PARSE(cr, enter); assert(e.line_count == 2);
+    parser_case(lf, 1, NULL, 0); assert(e.line_count == 1);
+    PARSE(crlf, enter); assert(e.line_count == 2);
+    PARSE(delayed, enter); assert(e.line_count == 2);
+    PARSE(twice, two); assert(e.line_count == 3);
     const int two_cr[] = {13,13};
-    PARSE(two_cr, two); assert(e.row_count == 3);
+    PARSE(two_cr, two); assert(e.line_count == 3);
     const int cr_inside[] = {27,'[',13,'3','~',27,'O',13,'F',27,13,-1};
     parser_case(cr_inside, sizeof(cr_inside)/sizeof(*cr_inside), NULL, 0);
-    assert(e.row_count == 1);
+    assert(e.line_count == 1);
     const int normal[] = {27,'[','D',27,'O','C',27,'[','H',27,'O','F',
                           27,'[','3','~',27,'[','7','~',27,'[','8','~',8,127,28,9};
     const int keys[] = {KEY_LEFT,KEY_RIGHT,KEY_HOME,KEY_END,KEY_DELETE,
@@ -724,13 +1147,13 @@ static void parser_tests(void) {
                             27,'[',-1,13,'3','~','z',27,']','a','b',10,-1,'v'};
     const int recovered[] = {KEY_LEFT,'x','y','z','v'};
     PARSE(recovery, recovered);
-    assert(e.row_count == 1 && strcmp(e.rows[0].text,"xyzv") == 0);
+    assert(e.line_count == 1 && strcmp(line_text(0),"xyzv") == 0);
     int long_sequence[40];
     long_sequence[0] = 27; long_sequence[1] = '[';
     for (int i = 2; i < 35; ++i) long_sequence[i] = '1';
     long_sequence[35] = 13; long_sequence[36] = '~'; long_sequence[37] = 'x';
     const int x[] = {'x'};
-    parser_case(long_sequence, 38, x, 1); assert(e.row_count == 1);
+    parser_case(long_sequence, 38, x, 1); assert(e.line_count == 1);
     const int quit[] = {KEY_QUIT};
     const int prefixes[][4] = {{0,0,0,0},{27,0,0,0},{27,'[',0,0},
         {27,'O',0,0},{27,'[',-1,0},{27,']',0,0}};
@@ -777,7 +1200,7 @@ static void lifecycle_tests(void) {
     input[input_length++] = 13; input[input_length++] = 10;
     input[input_length++] = 'x'; input[input_length++] = 17;
     assert(kmain() == 0 && restores == 1 && unbinds == 1);
-    assert(strstr(output, "Row 002/002 Len 001/256 Col 001"));
+    assert(strstr(output, "Row 2/2 Col 1/1 Used 4/131072 | READY"));
     puts("PASS lifecycle: I/O errors, partial writes, timeout without redraw and cleanup");
 }
 
@@ -828,11 +1251,11 @@ static void transport_tests(void) {
     /* Actual frame bytes remain identical while RX arrives inside ANSI
      * sequences. Use static captures; no additional target allocation. */
     {
-        static char frame_copy[2247];
+        static char frame_copy[EDITOR_FRAME_BOUND];
         unsigned int length;
         reset_io(); assert(terminal_open() == 0); full_fixture();
         assert(editor_render(&e) == 0);
-        length = output_length; assert(length == sizeof(frame_copy));
+        length = output_length; assert(length <= sizeof(frame_copy));
         memcpy(frame_copy, output, length);
         output_length = 0;
         arrive(27, writes + 1); arrive('[', writes + 2); arrive('B', writes + 3);
@@ -896,7 +1319,8 @@ static void transport_tests(void) {
 }
 
 static void rx_service_tests(void) {
-    static char expected_frame[2247];
+    static char expected_frame[EDITOR_FRAME_BOUND];
+    unsigned int expected_length;
     int k;
     /* Public calls never nest inside TX. Every successful service restores
      * timed mode, does not transmit, and has exactly one 16-read budget. */
@@ -913,31 +1337,51 @@ static void rx_service_tests(void) {
     assert(terminal_close(0) == 0);
     assert(terminal_service_rx() == -1);
 
-    /* 28 fixed services plus ceil(visible/16) per rendered document row.
-     * All 143 construction sessions precede the single F1 TX session. */
+    /* 29 fixed services (RXFIX3: +1 in the status line), one per rendered
+     * document row (RXFIX3 B1), one per scanned non-cursor row (RXFIX3 B2),
+     * plus ceil(visible/16) per rendered document row plus
+     * (RXFIX1) floor(length/16) per scanned non-cursor row. All construction
+     * sessions precede the single F1 TX session. Since RXFIX1 the fixture's
+     * own editor_goto also services RX, so counts are taken after it. */
     reset_io(); assert(terminal_open() == 0); full_fixture();
     before = e;
-    assert(editor_render(&e) == 0 && output_length == sizeof(expected_frame));
-    assert(poll_sessions == 144 && sets == 289);
-    memcpy(expected_frame, output, sizeof(expected_frame));
-    reset_io(); assert(terminal_open() == 0);
-    for (int session = 1; session <= 143; ++session)
-        arrive_service((unsigned char)(' ' + (session - 1) % 95), session);
-    assert(editor_render(&e) == 0 && arrival_at == 143);
-    assert(output_length == sizeof(expected_frame));
-    assert(memcmp(output, expected_frame, sizeof(expected_frame)) == 0);
-    assert(memcmp(&e, &before, sizeof(e)) == 0);
-    for (int i = 0; i < 143; ++i) read_expected(' ' + i % 95);
-    assert(terminal_close(0) == 0);
+    {
+        int base = poll_sessions, base_sets = sets;
+        assert(editor_render(&e) == 0 && output_length <= sizeof(expected_frame));
+        assert(poll_sessions - base == FULL_FRAME_SESSIONS + 1);
+        assert(sets - base_sets == 2 * (FULL_FRAME_SESSIONS + 1));
+    }
+    expected_length = output_length;
+    memcpy(expected_frame, output, expected_length);
+    /* One byte becomes available at each construction session and must be
+     * pumped by exactly that session. RXFIX3: 541 sessions exceed the
+     * 512-byte FIFO when nothing is consumed during a render, so two passes
+     * of 512 sessions (1..512 and 30..541) cover every session. */
+    for (int pass = 0; pass < 2; ++pass) {
+        const int first = pass ? FULL_FRAME_SESSIONS - 511 : 1;
+        const int last = pass ? FULL_FRAME_SESSIONS : 512;
+        reset_io(); assert(terminal_open() == 0);
+        for (int session = first; session <= last; ++session)
+            arrive_service((unsigned char)(' ' + (session - 1) % 95), session);
+        assert(editor_render(&e) == 0 && arrival_at == (unsigned int)(last - first + 1));
+        assert(output_length == expected_length);
+        assert(memcmp(output, expected_frame, expected_length) == 0);
+        assert(memcmp(&e, &before, sizeof(e)) == 0);
+        for (int session = first; session <= last; ++session)
+            read_expected(' ' + (session - 1) % 95);
+        assert(terminal_close(0) == 0);
+    }
 
-    /* Zero/80/256-character row cases have 28/33/33 services. The viewport
-     * clips the 256-character row before chunk construction. */
+    /* Zero/80/256-character row cases have 30/35/35 services (RXFIX3: 29
+     * fixed + B1 for the single, cursor, row; no B2). The viewport
+     * clips the 256-character row before chunk construction; the single row
+     * is the cursor row, which is never scanned (unchanged by RXFIX1). */
     const unsigned int lengths[] = {0,80,256};
     for (unsigned int t = 0; t < 3; ++t) {
         reset_io(); assert(terminal_open() == 0); init();
-        for (unsigned int i = 0; i < lengths[t]; ++i) reference[i] = 'a';
-        reference[lengths[t]] = 0; row(0, reference);
-        int sessions = t ? 33 : 28;
+        memset(reference, 'a', lengths[t]);
+        doc_begin(); doc_add(reference, lengths[t]); doc_end();
+        int sessions = t ? 35 : 30;
         assert(editor_render(&e) == 0 && poll_sessions == sessions + 1);
         assert(sets == 1 + 2 * (sessions + 1));
         assert(terminal_close(0) == 0);
@@ -945,14 +1389,19 @@ static void rx_service_tests(void) {
 
     /* Fragmented sequence prefix is already in the production parser.
      * Continuations and commands stay ordered without renderer dispatch. */
+    /* Session numbers are relative to the end of the fixture (RXFIX1: its
+     * editor_goto services RX); the last ones are the frame's last services. */
     reset_io(); assert(terminal_open() == 0); full_fixture(); before = e;
     input[input_length++] = 27; assert(terminal_read_key(&k) == 0);
-    arrive_service('[', 3); arrive_service('A', 7);
-    arrive_service(27, 134); arrive_service('[', 140); arrive_service('B', 141);
-    arrive_service(17, 142);
+    {
+        int base = poll_sessions, n = FULL_FRAME_SESSIONS;
+        arrive_service('[', base + 3); arrive_service('A', base + 7);
+        arrive_service(27, base + n - 9); arrive_service('[', base + n - 3);
+        arrive_service('B', base + n - 2); arrive_service(17, base + n - 1);
 #ifdef KILO_RX_DIAGNOSTICS
-    arrive_service(18, 143); arrive_service(20, 143);
+        arrive_service(18, base + n); arrive_service(20, base + n);
 #endif
+    }
     assert(editor_render(&e) == 0 && memcmp(&e, &before, sizeof(e)) == 0);
     assert(terminal_read_key(&k) == 0); read_expected(KEY_UP);
     assert(terminal_read_key(&k) == 0); assert(terminal_read_key(&k) == 0);
@@ -978,12 +1427,13 @@ static void rx_service_tests(void) {
 
     /* Entry/restore failures at EVERY full-frame construction service.
      * Not even a frame prefix may be transmitted. */
-    for (int session = 1; session <= 143; ++session) {
+    for (int session = 1; session <= FULL_FRAME_SESSIONS; ++session) {
         for (int restore = 0; restore <= 1; ++restore) {
             reset_io(); assert(terminal_open() == 0); full_fixture(); before = e;
-            fail_set = 2 * session + restore;
+            int base_sets = sets; /* 1 before RXFIX1 (open only) */
+            fail_set = base_sets - 1 + 2 * session + restore;
             assert(editor_render(&e) == -1 && writes == 0 && output_length == 0);
-            assert(sets == 2 * session + 1);
+            assert(sets == base_sets + 2 * session);
             assert(memcmp(&e, &before, sizeof(e)) == 0);
             assert(terminal_read_key(&k) == -1 && terminal_service_rx() == -1);
             assert(terminal_close(1) == 1 && restores == 1 && unbinds == 1);
@@ -999,6 +1449,403 @@ static void rx_service_tests(void) {
     fault = 4; fail_write = 1;
     assert(terminal_close(1) == 1 && restores == 1 && unbinds == 1);
     puts("PASS F3: all construction services, <=16 RX budget, no TX, ordered keys, FIFO boundaries, immutable document/frame and all switch failures");
+}
+
+/* ---- M2.3-RXFIX1: RX service during line scans ------------------------- */
+
+/* Independent reference for find_eol/find_bol: bytes are examined one at a
+ * time; after every 16th examined byte RX is serviced, but only while the
+ * terminator ('\n' found, or document start/end reached) is still ahead.
+ * `chars` line bytes are followed by a '\n' iff `terminated`. */
+static unsigned int ref_scan_services(uint32_t chars, int terminated) {
+    unsigned int services = 0;
+    uint32_t total = chars + (terminated ? 1U : 0U);
+    for (uint32_t examined = 1; examined < total; ++examined)
+        if (examined % EDITOR_SCAN_SERVICE_BYTES == 0U) ++services;
+    return services;
+}
+
+/* Sessions of one editor_render: 29 fixed construction services (RXFIX3:
+ * +1 in the status line), one per document row (RXFIX3 B1), one after the
+ * scan of every non-cursor row (RXFIX3 B2), one per
+ * 16-byte chunk of visible text, the scan of every non-cursor row, and the
+ * final TX session. Derived from the document by independent scanning. */
+static unsigned int ref_render_sessions(void) {
+    unsigned int sessions = 29;
+    uint32_t pos = e.top_start;
+    for (uint32_t y = 0; y < EDITOR_TEXT_ROWS && e.rowoff + y < e.line_count; ++y) {
+        uint32_t row = e.rowoff + y, n = line_len_at(pos);
+        uint32_t visible = n > e.coloff ? n - e.coloff : 0U;
+        if (visible > EDITOR_COLS) visible = EDITOR_COLS;
+        sessions += 1U + (visible + 15U) / 16U;
+        if (row != e.cy) sessions += 1U + ref_scan_services(n, row + 1U < e.line_count);
+        pos += n + 1U;
+    }
+    return sessions + 1U;
+}
+
+/* rows lines: line 0 has top_len bytes, lines 1..rows-2 are short, the last
+ * line has last_len bytes. */
+static void scan_doc(uint32_t top_len, unsigned int rows, uint32_t last_len) {
+    static char line[1200];
+    assert(top_len < sizeof(line) && last_len < sizeof(line));
+    init(); doc_begin();
+    memset(line, 't', top_len); doc_add(line, top_len);
+    for (unsigned int r = 1; r + 1U < rows; ++r) {
+        char label[16];
+        int n = snprintf(label, sizeof(label), "r%02u", r);
+        doc_add(label, (uint32_t)n);
+    }
+    for (uint32_t i = 0; i < last_len; ++i) line[i] = (char)('a' + i % 26U);
+    doc_add(line, last_len);
+    doc_end();
+}
+
+static unsigned int counted_key(int k, int expected_result) {
+    int base = poll_sessions;
+    assert(editor_key(&e, k) == expected_result);
+    return (unsigned int)(poll_sessions - base);
+}
+
+static void rxfix1_tests(void) {
+    static const uint32_t tops[] = {0, 15, 16, 17, 31, 47, 79, 133, 200, 1023, 1024, 1025, 1100};
+    static const uint32_t closed[][2] = {{0,0},{15,0},{16,1},{17,1},{31,1},{47,2},{79,4},
+        {133,8},{200,12},{1023,63},{1024,64},{1025,64},{1100,68}};
+    unsigned int cases = 0;
+    reset_io(); assert(terminal_open() == 0);
+    /* The reference agrees with the closed form at every boundary. */
+    for (unsigned int i = 0; i < sizeof(closed)/sizeof(*closed); ++i) {
+        assert(ref_scan_services(closed[i][0], 1) == closed[i][1]);
+        assert(ref_scan_services(closed[i][0], 0) == (closed[i][0] ? (closed[i][0] - 1U) / 16U : 0U));
+    }
+
+    /* A. Enter on the last visible row: one service before the scan plus
+     * the scan of the departing top line; with horizontal scroll (last line
+     * of 200 bytes, coloff 121) and without (short last line). */
+    for (unsigned int t = 0; t < sizeof(tops)/sizeof(*tops); ++t)
+    for (unsigned int h = 0; h < 2; ++h) {
+        uint32_t last = h ? 200U : 3U;
+        scan_doc(tops[t], 23, last);
+        cursor(22, last);
+        assert(e.rowoff == 0 && e.coloff == (h ? 121U : 0U));
+        snapshot();
+        assert(counted_key(KEY_ENTER, 1) == 1U + ref_scan_services(tops[t], 1));
+        invariants(); render_check();
+        assert(e.cy == 23 && e.rowoff == 1 && e.coloff == 0 && e.top_start == tops[t] + 1U);
+        assert(e.line_count == before.line_count + 1U && editor_length(&e) == before_length + 1U);
+        ++cases;
+    }
+
+    /* B. Up scans the previous line backwards (first line: no terminator),
+     * also across the gap and when scrolling up; Down scans the next line
+     * forwards and, at the bottom row, the departing top line. */
+    static const uint32_t lens[] = {0, 1, 15, 16, 17, 79, 80, 200, 1023, 1024, 1025, 1100};
+    for (unsigned int i = 0; i < sizeof(lens)/sizeof(*lens); ++i) {
+        uint32_t n = lens[i];
+        scan_doc(n, 2, 1); cursor(1, 1);
+        assert(counted_key(KEY_UP, 1) == ref_scan_services(n, 0));
+        invariants(); render_check();
+        assert(e.cy == 0 && e.line_length == n);
+        /* Middle line, then the same with the gap inside the scanned line. */
+        init(); doc_begin(); doc_str("a");
+        memset(reference, 'm', n); doc_add(reference, n); doc_str("x"); doc_end();
+        cursor(2, 1);
+        assert(counted_key(KEY_UP, 1) == ref_scan_services(n, 1));
+        invariants(); render_check();
+        cursor(1, n / 2U); assert(editor_key(&e, 'G') == 1);
+        assert(e.gap_start == line_start_of(1) + n / 2U + 1U);
+        cursor(2, 1);
+        assert(counted_key(KEY_UP, 1) == ref_scan_services(n + 1U, 1));
+        invariants(); render_check();
+        assert(e.line_length == n + 1U);
+        /* Scroll up: the cursor on the top row, previous line (29) long. */
+        {
+            init(); doc_begin();
+            for (unsigned int r = 0; r < 40; ++r) {
+                if (r == 29) { memset(reference, 'u', n); doc_add(reference, n); }
+                else doc_str("row");
+            }
+            doc_end();
+        }
+        cursor(30, 0); assert(editor_set_view(&e, 30, 0) == 0);
+        assert(counted_key(KEY_UP, 1) == ref_scan_services(n, 1));
+        invariants(); render_check();
+        assert(e.cy == 29 && e.rowoff == 29 && e.top_start == e.line_start);
+        /* Down without scrolling: next line terminated / last line. */
+        init(); doc_begin(); doc_str("a"); doc_add(reference, n); doc_str("z"); doc_end();
+        cursor(0, 1);
+        assert(counted_key(KEY_DOWN, 1) == ref_scan_services(n, 1));
+        invariants(); render_check();
+        cursor(1, 0);
+        assert(counted_key(KEY_DOWN, 1) == ref_scan_services(1, 0));
+        /* Down at the bottom row: scan of line 23 (last line, n bytes), one
+         * service before the top scan, then the 200-byte top line. */
+        scan_doc(200, 24, n); cursor(22, 0);
+        assert(counted_key(KEY_DOWN, 1) == ref_scan_services(n, 0) + 1U + ref_scan_services(200, 1));
+        invariants(); render_check();
+        assert(e.cy == 23 && e.rowoff == 1 && e.top_start == 201U);
+        cases += 7;
+    }
+
+    /* D. RX service failure before the scan, at the first, a middle and the
+     * last service of the scan (entry and restore). Enter has already split
+     * the line: the text is valid and complete, rowoff/top_start keep their
+     * old consistent pair, the latched transport error stops all output. */
+    {
+        const unsigned int total = 1U + ref_scan_services(200, 1);
+        const unsigned int which[] = {1, 2, total / 2U, total};
+        for (unsigned int w = 0; w < 4; ++w)
+        for (int restore = 0; restore <= 1; ++restore) {
+            reset_io(); assert(terminal_open() == 0);
+            scan_doc(200, 23, 40); cursor(22, 40); snapshot();
+            int base_sets = sets;
+            fail_set = base_sets + 2 * (int)which[w] - 1 + restore;
+            assert(editor_key(&e, KEY_ENTER) == -1);
+            assert(sets == base_sets + 2 * (int)which[w]);
+            assert(e.rowoff == before.rowoff && e.top_start == before.top_start);
+            assert(e.cy == before.cy + 1U && e.cx == 0 && e.coloff == 0);
+            assert(e.line_count == before.line_count + 1U);
+            assert(e.gap_start <= e.gap_end && e.gap_end <= e.capacity);
+            assert(editor_length(&e) == before_length + 1U && at(before_length) == '\n');
+            for (uint32_t i = 0; i < before_length; ++i) assert(at(i) == before_text[i]);
+            assert(editor_check(&e) == -1); /* cursor outside the old view */
+            int old_writes = writes;
+            assert(editor_key(&e, 'x') == -1 && editor_length(&e) == before_length + 1U);
+            assert(editor_render(&e) == -1 && writes == old_writes);
+            assert(terminal_service_rx() == -1);
+            assert(terminal_close(1) == 1 && restores == 1 && unbinds == 1);
+            ++cases;
+        }
+        /* A read error during the first service. */
+        reset_io(); assert(terminal_open() == 0);
+        scan_doc(200, 23, 3); cursor(22, 3); snapshot();
+        rx_failure = -1;
+        assert(editor_key(&e, KEY_ENTER) == -1);
+        rx_failure = 0;
+        assert(e.rowoff == before.rowoff && e.top_start == before.top_start);
+        assert(editor_length(&e) == before_length + 1U);
+        assert(terminal_close(1) == 1);
+        /* Up failing in the middle of the backward scan: nothing changes. */
+        for (unsigned int s = 1; s <= ref_scan_services(200, 1); s += 6) {
+            reset_io(); assert(terminal_open() == 0);
+            init(); doc_begin(); doc_str("a"); memset(reference, 'm', 200);
+            doc_add(reference, 200); doc_str("x"); doc_end();
+            cursor(2, 1); snapshot();
+            fail_set = sets + 2 * (int)s - 1;
+            assert(editor_key(&e, KEY_UP) == -1);
+            unchanged(before.diagnostic);
+            assert(editor_check(&e) == 0);
+            assert(terminal_close(1) == 1);
+            ++cases;
+        }
+        /* Down at the bottom row failing at the service before the top scan:
+         * the cursor already moved, rowoff/top_start keep the old pair. */
+        reset_io(); assert(terminal_open() == 0);
+        scan_doc(200, 24, 40); cursor(22, 0); snapshot();
+        fail_set = sets + 2 * (int)(ref_scan_services(40, 0) + 1U) - 1;
+        assert(editor_key(&e, KEY_DOWN) == -1);
+        assert(e.cy == 23 && e.rowoff == 0 && e.top_start == 0 && same_text());
+        assert(terminal_close(1) == 1);
+        ++cases;
+    }
+
+    /* F. Renderer: rows of every scan boundary, with and without horizontal
+     * and vertical scroll; session counts against the independent reference. */
+    {
+        static const uint32_t rl[] = {0, 15, 16, 17, 80, 200, 1023, 1024, 1025, 1100};
+        static const uint32_t spots[][2] = {{0,0},{5,10},{22,3},{25,150},{39,0},{17,1000}};
+        reset_io(); assert(terminal_open() == 0);
+        init(); doc_begin();
+        for (unsigned int r = 0; r < 40; ++r) {
+            uint32_t n = rl[r % 10];
+            for (uint32_t x = 0; x < n; ++x) reference[x] = (char)('A' + (r + x) % 26U);
+            doc_add(reference, n);
+        }
+        doc_end();
+        for (unsigned int i = 0; i < sizeof(spots)/sizeof(*spots); ++i) {
+            uint32_t cy = spots[i][0], cx = spots[i][1];
+            if (cx > line_len(cy)) cx = line_len(cy);
+            cursor(cy, cx);
+            int base = poll_sessions;
+            render_check();
+            assert((unsigned int)(poll_sessions - base) == ref_render_sessions());
+            ++cases;
+        }
+        assert(terminal_close(0) == 0);
+    }
+    printf("PASS M2.3-RXFIX1: %u cases; scans service RX every %u bytes, service before the top-line scan, failures keep rowoff/top_start consistent\n",
+           cases, EDITOR_SCAN_SERVICE_BYTES);
+}
+
+/* ---- M2.3-RXFIX2: RX service during gap moves -------------------------- */
+
+/* Independent reference for move_gap: bytes are copied one at a time; after
+ * every 16th copied byte RX is serviced, but only while bytes remain. */
+static unsigned int ref_move_services(uint32_t distance) {
+    unsigned int services = 0;
+    for (uint32_t copied = 1; copied < distance; ++copied)
+        if (copied % EDITOR_MOVE_SERVICE_BYTES == 0U) ++services;
+    return services;
+}
+
+/* Whole logical text equals model[0..length). */
+static int text_is_model(void) {
+    uint32_t done = 0;
+    if (editor_length(&e) != model_length) return 0;
+    while (done < model_length) {
+        uint32_t n = editor_read(&e, done, compare_buffer, sizeof(compare_buffer));
+        if (n == 0 || memcmp(compare_buffer, model + done, n) != 0) return 0;
+        done += n;
+    }
+    return 1;
+}
+
+/* One line of `length` pattern bytes with the gap at `gap` (0 or the end),
+ * cursor at column `column`; model[] holds the same text. No RX service is
+ * needed for this setup's own key presses beyond those counted by callers. */
+static void move_doc(uint32_t length, int gap_at_start, uint32_t column) {
+    for (uint32_t i = 0; i < length; ++i) model[i] = (char)('a' + i % 26U);
+    model_length = length;
+    init();
+    assert(editor_load(&e, model, length) == 0);
+    if (gap_at_start) {
+        /* Insert and remove one byte at 0: text unchanged, gap now at 0. */
+        cursor(0, 0);
+        assert(editor_key(&e, 'Z') == 1 && editor_key(&e, KEY_BACKSPACE) == 1);
+        assert(e.gap_start == 0 && text_is_model());
+    }
+    assert(editor_goto(&e, 0, column) == 0);
+    invariants();
+}
+
+static void model_insert(uint32_t at, char c) {
+    memmove(model + at + 1, model + at, model_length - at);
+    model[at] = c;
+    ++model_length;
+}
+
+static void rxfix2_tests(void) {
+    static const uint32_t distances[] = {0, 1, 15, 16, 17, 31, 32, 33, 1023, 1024, 1025,
+                                         4096, 8192, 32768, 131071};
+    unsigned int cases = 0;
+    reset_io(); assert(terminal_open() == 0);
+    /* The reference agrees with max(0, ceil(D/16) - 1) at every distance. */
+    for (unsigned int i = 0; i < sizeof(distances)/sizeof(*distances); ++i) {
+        uint32_t d = distances[i];
+        assert(ref_move_services(d) == (d ? (d + 15U) / 16U - 1U : 0U));
+    }
+    /* Both directions: one line of 131071 bytes, the gap at the end (move
+     * down by D) or at 0 (move up by D). Inserting one byte on a single line
+     * needs no scan, so every service of the key is a move_gap service. */
+    for (unsigned int i = 0; i < sizeof(distances)/sizeof(*distances); ++i)
+    for (int up = 0; up <= 1; ++up) {
+        const uint32_t length = 131071U;
+        uint32_t d = distances[i], at = up ? d : length - d;
+        move_doc(length, up, at);
+        uint32_t gap_before = e.gap_start;
+        assert(gap_before == (up ? 0U : length));
+        snapshot();
+        assert(counted_key('Q', 1) == ref_move_services(d));
+        model_insert(at, 'Q');
+        assert(text_is_model());
+        assert(e.gap_start == at + 1U && e.gap_end - e.gap_start == e.capacity - editor_length(&e));
+        assert(e.cy == 0 && e.cx == at + 1U && e.line_start == 0 && e.line_length == length + 1U);
+        invariants();
+        ++cases;
+    }
+    /* Backspace and Delete also move the gap first (down by D). */
+    for (unsigned int i = 0; i < 9; ++i) {
+        uint32_t d = distances[i] + 1U;
+        move_doc(4000, 0, 4000U - d + 1U);
+        assert(counted_key(KEY_BACKSPACE, 1) == ref_move_services(d - 1U));
+        memmove(model + 4000 - d, model + 4000 - d + 1, d - 1U); --model_length;
+        assert(text_is_model()); invariants();
+        move_doc(4000, 0, 4000U - d);
+        assert(counted_key(KEY_DELETE, 1) == ref_move_services(d));
+        memmove(model + 4000 - d, model + 4000 - d + 1, d - 1U); --model_length;
+        assert(text_is_model()); invariants();
+        cases += 2;
+    }
+
+    /* A 12-byte burst during a 4096-byte move, one byte per service and
+     * all at once: every byte reaches the FIFO in order. (Service-driven
+     * arrival model: not a proof of the hardware timing margin.) */
+    for (int at_once = 0; at_once <= 1; ++at_once)
+    for (int up = 0; up <= 1; ++up) {
+        static const char burst[] = "Xabcdefghijk";
+        reset_io(); assert(terminal_open() == 0);
+        move_doc(8192, up, 4096U);
+        int base = poll_sessions;
+        for (int b = 0; b < 12; ++b) arrive_service((unsigned char)burst[b], base + 1 + (at_once ? 0 : b));
+        assert(editor_key(&e, 'Q') == 1 && arrival_at == 12);
+        model_insert(4096, 'Q');
+        assert(text_is_model()); invariants();
+        for (int b = 0; b < 12; ++b) read_expected(burst[b]);
+        assert(terminal_close(0) == 0);
+        ++cases;
+    }
+
+    /* RX failure at the first, a middle and the last service of an 8192-byte
+     * move in both directions (mode entry and restore), and a read error at
+     * the first: -1, logical text, cursor and line caches unchanged, gap
+     * bounds consistent at a 16-byte boundary, no further output. */
+    {
+        const unsigned int total = ref_move_services(8192);
+        const unsigned int which[] = {1, total / 2U, total};
+        for (unsigned int w = 0; w < 3; ++w)
+        for (int up = 0; up <= 1; ++up)
+        for (int mode = 0; mode <= 2; ++mode) {
+            if (mode == 2 && w) continue; /* read error: first service only */
+            reset_io(); assert(terminal_open() == 0);
+            move_doc(8192, up, up ? 8192U : 0U);
+            uint32_t gap0 = e.gap_start;
+            snapshot();
+            int base_sets = sets;
+            if (mode == 2) rx_failure = -1;
+            else fail_set = base_sets + 2 * (int)which[w] - 1 + mode;
+            assert(editor_key(&e, 'Q') == -1);
+            rx_failure = 0;
+            unsigned int done = mode == 2 ? 1U : which[w];
+            if (mode != 2) assert(sets == base_sets + 2 * (int)which[w]);
+            assert(text_is_model() && same_text());
+            assert(e.cy == before.cy && e.cx == before.cx && e.line_start == before.line_start);
+            assert(e.line_length == before.line_length && e.line_count == before.line_count);
+            assert(e.rowoff == before.rowoff && e.top_start == before.top_start);
+            assert(e.gap_start == (up ? gap0 + 16U * done : gap0 - 16U * done));
+            assert(e.gap_end - e.gap_start == e.capacity - editor_length(&e));
+            assert(editor_check(&e) == 0); /* valid buffer, operation not applied */
+            int old_writes = writes;
+            assert(editor_render(&e) == -1 && writes == old_writes);
+            assert(terminal_service_rx() == -1);
+            assert(terminal_close(1) == 1 && restores == 1 && unbinds == 1);
+            ++cases;
+        }
+    }
+
+    /* Software FIFO: 512 bytes arriving during a long move fit; 513 are a
+     * fatal overflow during the move, with no insert and no output. */
+    for (int over = 0; over <= 1; ++over) {
+        reset_io(); assert(terminal_open() == 0);
+        move_doc(16384, 0, 0);
+        snapshot();
+        for (int b = 0; b < 512 + over; ++b) arrive_service('x', poll_sessions + 1);
+        int old_writes = writes;
+        if (!over) {
+            assert(editor_key(&e, 'Q') == 1 && arrival_at == 512);
+            model_insert(0, 'Q'); assert(text_is_model());
+            for (int b = 0; b < 512; ++b) read_expected('x');
+            assert(terminal_close(0) == 0);
+        } else {
+            assert(editor_key(&e, 'Q') == -1);
+            assert(same_text() && e.cx == before.cx && editor_check(&e) == 0);
+            assert(editor_render(&e) == -1 && writes == old_writes);
+            int k; assert(terminal_read_key(&k) == -1);
+            assert(terminal_close(1) == 1 && restores == 1 && unbinds == 1);
+        }
+        ++cases;
+    }
+    printf("PASS M2.3-RXFIX2: %u cases; gap moves service RX every %u bytes in both directions, burst order, failures keep text/cursor/caches, FIFO 512/513\n",
+           cases, EDITOR_MOVE_SERVICE_BYTES);
 }
 
 #ifdef KILO_RX_DIAGNOSTICS
@@ -1090,8 +1937,8 @@ static void diagnostic_tests(void) {
     input[input_length++] = 20; input[input_length++] = 17;
     assert(kmain() == 0);
     terminal_diag_snapshot(&snap, 0);
-    assert(snap.delivered == 257 && snap.accepted == 256 && snap.rx_direct == 258);
-    assert(strstr(output, "Row length: 0000000256"));
+    assert(snap.delivered == 257 && snap.accepted == 257 && snap.rx_direct == 258);
+    assert(strstr(output, "Row length: 0000000257"));
 
     reset_io(); input[input_length++] = 18;
     input[input_length++] = 'a'; input[input_length++] = 13;
@@ -1465,10 +2312,13 @@ static void batch_model_key(int k) {
 
 static void batch_frame_complete(void) {
     unsigned int count = 0;
-    editor_init(&e); /* Independent expected editor fixture; not main's document. */
+    init(); /* Independent expected editor fixture; not main's document. */
     if (batch_frames > 1) {
         switch (batch_kind) {
         case B_SINGLE: batch_model_key('a'); break;
+        case B_JOIN_BS: case B_JOIN_DELETE:
+            for (int c = 'a'; c <= 'e'; ++c) batch_model_key(c);
+            batch_model_key(KEY_LEFT); batch_model_key(KEY_LEFT); break;
         case B_MULTI:
             batch_model_key('a'); batch_model_key('b'); batch_model_key('c'); break;
         case B_130: case B_CONTINUOUS:
@@ -1486,14 +2336,27 @@ static void batch_frame_complete(void) {
             if (batch_kind == B_MOVES || batch_frames == 3) batch_model_key(KEY_LEFT);
             break;
         case B_MALFORMED: batch_model_key('b'); break;
-        case B_FULL_LINE:
+        case B_LONG_LINE: /* No line limit: all 259 bytes are accepted. */
             count = (unsigned int)(batch_frames - 1) * 64U;
-            if (count > 256) count = 256;
-            for (unsigned int i = 0; i < count; ++i) batch_model_key('a');
-            if (batch_frames == 6) batch_model_key('X');
+            if (count > 259) count = 259;
+            for (unsigned int i = 0; i < count; ++i) batch_model_key(i < 256 ? 'a' : 'X');
             break;
-        case B_FULL_DOC:
-            for (unsigned int i = 0; i < 64; ++i) batch_model_key(KEY_ENTER);
+        case B_MANY_LINES: /* 65 Enters: no 64-line limit, two batches. */
+            /* This fixture is built inside the TX observer. Since M2.3-RXFIX1
+             * a scrolling Enter services RX (update_offsets), which must never
+             * nest inside TX, so the same state (count empty lines, cursor on
+             * the last, minimal view) is built by load + goto instead; empty
+             * lines need no scan service. */
+            count = batch_frames == 2 ? 64U : 65U;
+            {
+                static char newlines[65];
+                int base = poll_sessions;
+                memset(newlines, '\n', count);
+                assert(editor_load(&e, newlines, count) == 0);
+                assert(editor_goto(&e, count, 0) == 0);
+                assert(poll_sessions == base);
+                invariants();
+            }
             break;
         case B_RESET_EDIT: break; /* a, Backspace => empty, still dirty. */
         case B_RESET_DIRTY:
@@ -1574,6 +2437,15 @@ static void batch_prepare(enum batch_case kind) {
 #endif
     switch (kind) {
     case B_SINGLE: batch_add('a'); break;
+    case B_JOIN_BS: case B_JOIN_DELETE:
+        batch_add('a'); batch_add('b'); batch_add('c'); batch_add(13);
+        batch_add('d'); batch_add('e');
+        if (kind == B_JOIN_BS) { batch_arrow('[', 'H'); batch_add(8); }
+        else {
+            batch_arrow('[', 'A'); batch_arrow('[', 'F');
+            batch_arrow('[', '3'); batch_add('~');
+        }
+        break;
     case B_MULTI: batch_add('a'); batch_add('b'); batch_add('c'); break;
     case B_130: case B_CONTINUOUS:
         for (int i = 0; i < (kind == B_130 ? 130 : 192); ++i) batch_add('0' + i % 10);
@@ -1607,13 +2479,13 @@ static void batch_prepare(enum batch_case kind) {
     case B_MOVES:
         batch_add('a'); batch_add('b'); batch_add('c');
         batch_arrow('[', 'D'); batch_arrow('[', 'D'); batch_arrow('[', 'C'); break;
-    case B_FULL_LINE:
+    case B_LONG_LINE:
         for (int i = 0; i < 256; ++i) batch_add('a');
         batch_add('X'); batch_add('X'); batch_add('X');
         batch_target_frames = 6; break;
-    case B_FULL_DOC:
+    case B_MANY_LINES:
         for (int i = 0; i < 65; ++i) batch_add(13);
-        break;
+        batch_target_frames = 3; break;
     case B_QUIT:
         batch_add('a'); batch_add('b'); batch_add(17); batch_add('z');
         batch_target_frames = 1; break;
@@ -1641,13 +2513,12 @@ static void batch_prepare(enum batch_case kind) {
     batch_first_end = input_length - (!error && kind != B_QUIT ? 1 : 0);
     if (kind == B_PROGRESS || kind == B_NOOPS || kind == B_SNAPSHOT || kind == B_RESET)
         batch_first_end = input_length; /* Quit/report is part of this stream. */
-    if (kind == B_ESC_BOUNDARY || kind == B_SS3_BOUNDARY || kind == B_FULL_DOC)
+    if (kind == B_ESC_BOUNDARY || kind == B_SS3_BOUNDARY)
         batch_first_end = batch_start + 64;
     if (kind == B_CSI_EMPTY || kind == B_SS3_EMPTY) batch_first_end = batch_start + 5;
     if (kind == B_ESC_TIMEOUT) batch_first_end = batch_start + 1;
     if (kind == B_DISCARD) batch_first_end = batch_start + 2;
     if (kind == B_QUIET) batch_first_end = batch_start + 4;
-    if (kind == B_FULL_LINE) batch_first_end = batch_start + 258;
     if (kind == B_RESET_DIRTY) batch_first_end = batch_start + 2;
     if (kind == B_RESET_FIFO) {
         batch_release = 0;
@@ -1681,6 +2552,8 @@ static void batch_run(enum batch_case kind) {
         assert(result.enqueued == result.rx_poll && result.fifo_peak <= 512);
         assert(result.fifo_pending == 0 && !result.overflows && !result.transport_error);
     }
+    if (kind == B_JOIN_BS || kind == B_JOIN_DELETE)
+        assert(result.delivered == 5 && result.accepted == 5);
     if (kind == B_QUIT || kind == B_RX_ERROR || kind == B_POLL_ENTRY ||
         kind == B_POLL_RESTORE || kind == B_RENDER_ERROR || kind == B_TX_ERROR) {
         unsigned int n = kind == B_QUIT ? 2U : 1U;
@@ -1696,7 +2569,7 @@ static void batch_run(enum batch_case kind) {
         assert(result.enqueued == 512U + result.delivered - 1U);
         assert(result.fifo_peak == 512 && result.transport_error);
     }
-    if (kind == B_FULL_LINE) assert(result.delivered == 259 && result.accepted == 256);
+    if (kind == B_LONG_LINE) assert(result.delivered == 259 && result.accepted == 259);
     if (kind == B_RESET || kind == B_SNAPSHOT || kind == B_REPORT_ERROR) {
         unsigned int n = kind == B_SNAPSHOT ? 3U : 1U;
         assert(result.delivered == n && result.accepted == n);
@@ -1776,18 +2649,23 @@ static void batch_rx_tests(void) {
 
 int main(void) {
     reset_io(); assert(terminal_open() == 0); interpreter_tests();
-    split_tests(); editing_tests(); navigation_tests();
-    renderer_tests(); renderer_failure_tests(); parser_tests(); lifecycle_tests(); transport_tests();
+    basic_tests(); split_tests(); editing_tests(); navigation_tests();
+    join_tests();
+    renderer_tests(); renderer_failure_tests();
+    capacity_tests(); large_document_tests(); integrity_tests(); gap_stress_tests();
+    parser_tests(); lifecycle_tests(); transport_tests();
     rx_service_tests();
+    rxfix1_tests();
+    rxfix2_tests();
 #ifdef KILO_RX_DIAGNOSTICS
     diagnostic_tests();
 #endif
     input_api_tests();
     batching_tests();
     batch_rx_tests();
-    printf("Host sizeof(row)=%zu sizeof(editor)=%zu (not target ABI measurements)\n",
-           sizeof(struct editor_row), sizeof(struct editor));
-    printf("Largest complete production frame observed: %u bytes (bound 2247, capacity 4096)\n", largest_frame);
-    puts("All B1.1/B1.2/B1.3a/H07-F1 host checks passed; no hardware execution.");
+    printf("Host sizeof(editor)=%zu, document capacity %lu bytes (not target ABI measurements)\n",
+           sizeof(struct editor), (unsigned long)EDITOR_CAPACITY);
+    printf("Largest complete production frame observed: %u bytes (bound %u, capacity 4096)\n", largest_frame, EDITOR_FRAME_BOUND);
+    puts("All B1.1/B1.2/B1.3a/H07-F1/M2.3 host checks passed; no hardware execution.");
     return 0;
 }

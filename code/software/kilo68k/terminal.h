@@ -1,6 +1,7 @@
 /* Kilo68k, BSD-2-Clause; see LICENSE. */
 #ifndef KILO68K_TERMINAL_H
 #define KILO68K_TERMINAL_H
+#include "d07_diag.h"
 
 enum terminal_key {
     KEY_NONE = 256, KEY_LEFT, KEY_RIGHT, KEY_UP, KEY_DOWN,
@@ -51,7 +52,7 @@ struct terminal_rx_diagnostics {
     uint32_t rx_direct, rx_poll, enqueued, overflows;
     uint32_t delivered, accepted;
     uint16_t fifo_peak, fifo_pending;
-    uint16_t row_length, cx, cy;
+    uint32_t row_length, cx, cy;
     uint8_t saturated, parser_state, transport_error, ctrl_t_included;
 };
 /* Reset never reads/flushes input. Snapshot freezes until the next reset.
@@ -63,6 +64,13 @@ void terminal_diag_accepted(void);
 int terminal_diag_report(const struct terminal_rx_diagnostics *snapshot);
 /* Shared saturating primitive; exposed to verify the boundary in host tests. */
 void terminal_diag_increment(uint32_t *counter, uint8_t *saturated);
+#endif
+
+#ifdef KILO_D07_ENABLED
+/* Caller validates document; terminal owns parser/FIFO/transport/D2 checks.
+ * ARM: 0 ignored/rejected, 1 acknowledged, -1 TX failure. No RX prefetch. */
+int terminal_d07_arm(int fixture_valid);
+void terminal_d07_freeze(void);
 #endif
 
 #endif

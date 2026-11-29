@@ -34,3 +34,19 @@ build/test-diagnostics: $(SOURCES) $(HEADERS) Makefile
 build/test-diagnostics-sanitize: $(SOURCES) $(HEADERS) Makefile
 	mkdir -p build
 	$(HOST_CC) $(CPPFLAGS) $(CFLAGS) -DKILO_RX_DIAGNOSTICS -fno-omit-frame-pointer -fsanitize=address,undefined -fno-sanitize-recover=all $(SOURCES) -o $@
+
+# M2.3-RXFIX3 white-box checks: test_rxfix3.c includes ../editor.c directly.
+.PHONY: test-rxfix3 sanitize-rxfix3
+test-rxfix3: build/test-rxfix3
+	./build/test-rxfix3
+
+sanitize-rxfix3: build/test-rxfix3-sanitize
+	./build/test-rxfix3-sanitize
+
+build/test-rxfix3: test_rxfix3.c ../editor.c ../editor.h ../terminal.h Makefile
+	mkdir -p build
+	$(HOST_CC) $(CPPFLAGS) $(CFLAGS) test_rxfix3.c -o $@
+
+build/test-rxfix3-sanitize: test_rxfix3.c ../editor.c ../editor.h ../terminal.h Makefile
+	mkdir -p build
+	$(HOST_CC) $(CPPFLAGS) $(CFLAGS) -fno-omit-frame-pointer -fsanitize=address,undefined -fno-sanitize-recover=all test_rxfix3.c -o $@

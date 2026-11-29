@@ -1,12 +1,29 @@
-/* Kilo68k M2.2-B1.3a, BSD-2-Clause; see LICENSE. */
+/* Kilo68k M2.3 (128 KiB gap buffer), BSD-2-Clause; see LICENSE. */
 #include "editor.h"
 #include "terminal.h"
 
 #define INPUT_BATCH_BYTES 64U
 
+/* Statically allocated document text (.bss); see editor.h for capacity. */
+static char document_text[EDITOR_CAPACITY];
 static struct editor document;
 #ifdef KILO_RX_DIAGNOSTICS
 static struct terminal_rx_diagnostics snapshot;
+#endif
+
+#ifdef KILO_D07_ENABLED
+/* Historical D07 fixture: empty line 0, then 63 lines of 256 bytes. */
+static int d07_fixture_valid(const struct editor *e) {
+    uint32_t i;
+    char c;
+    if (e->line_count != 64 || editor_length(e) != 63U * 257U || e->cy != 1 ||
+        e->cx || e->rowoff || e->coloff) return 0;
+    for (i = 0; i < 63U * 257U; ++i) {
+        if (editor_read(e, i, &c, 1) != 1) return 0;
+        if ((c == '\n') != (i % 257U == 0)) return 0;
+    }
+    return 1;
+}
 #endif
 
 int kmain(void) {
@@ -14,7 +31,7 @@ int kmain(void) {
 #ifdef KILO_RX_DIAGNOSTICS
     int showing_snapshot = 0;
 #endif
-    editor_init(&document);
+    if (editor_init(&document, document_text, EDITOR_CAPACITY) < 0) goto cleanup;
     if (terminal_open() < 0) goto cleanup;
     if (editor_render(&document) < 0) goto cleanup;
     for (;;) {
@@ -34,16 +51,23 @@ int kmain(void) {
                 /* Commands are ordered barriers, with no prefetch before
                  * reset eligibility or diagnostic snapshot evaluation. */
                 if (key == 18) {
-                    if (document.row_count == 1 && document.rows[0].length == 0 &&
+#ifdef KILO_D07_ENABLED
+                    d07_request_cancel();
+#endif
+                    if (editor_length(&document) == 0 &&
                         terminal_diag_reset() == 0) {
                         showing_snapshot = 0;
                     }
                     break; /* Preserve any earlier dirty editor state. */
                 }
                 if (key == 20) {
+#ifdef KILO_D07_ENABLED
+                    d07_request_cancel();
+                    terminal_d07_freeze();
+#endif
                     if (!showing_snapshot) {
                         terminal_diag_snapshot(&snapshot, 1);
-                        snapshot.row_length = document.rows[document.cy].length;
+                        snapshot.row_length = document.line_length;
                         snapshot.cx = document.cx; snapshot.cy = document.cy;
                         showing_snapshot = 1;
                     }
@@ -51,13 +75,27 @@ int kmain(void) {
                     dirty = 0; /* Never overwrite the frozen report. */
                     break;
                 }
+#ifdef KILO_D07_ENABLED
+                if (key == 21) {
+                    int armed;
+                    d07_request_cancel();
+                    armed = terminal_d07_arm(d07_fixture_valid(&document));
+                    if (armed < 0) goto cleanup;
+                    if (armed > 0) dirty = 0; /* Keep the ARM acknowledgement. */
+                    break;
+                }
+                {
+                    int request = d07_request_key(key);
+                    if (request < 0) goto cleanup;
+                    if (request) { dirty = 0; break; }
+                }
+#endif
                 if (showing_snapshot) result = 0;
                 else if (key >= 32 && key <= 126) {
-                    uint16_t row = document.cy;
-                    uint16_t length = document.rows[row].length;
+                    uint32_t length = editor_length(&document);
                     terminal_diag_delivered();
                     result = editor_key(&document, key);
-                    if (result >= 0 && document.rows[row].length == length + 1U)
+                    if (result >= 0 && editor_length(&document) == length + 1U)
                         terminal_diag_accepted();
                 } else result = editor_key(&document, key);
 #else
