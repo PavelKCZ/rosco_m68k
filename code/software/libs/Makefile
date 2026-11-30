@@ -32,6 +32,28 @@ INSTALL_INC=$(INSTALL_DIR)/include
 
 UBERLIB=librosco_m68k.a
 
+# Recipe for every library archive: recreate the archive from exactly its
+# listed objects. Updating an existing archive in place ("ar r") never
+# removes members that are no longer built, so they would survive.
+define ARCHIVE_RECIPE
+$(RM_F) $@
+$(AR) $(ARFLAGS) rs $@ $(filter %.o,$^)
+$(RANLIB) $@
+endef
+
+# $(call ARCHIVE_MEMBERS_CHECK,archive,objects): force the archive to be
+# rebuilt when its current members differ from the intended objects (for
+# example an object removed from the list, or a stale member). File
+# timestamps alone cannot detect a removed object. The comparison is exact
+# and ordered ("ar t" lists members in the order ARCHIVE_RECIPE adds them),
+# so duplicate members are detected too; object lists must therefore not
+# contain the same object twice.
+define ARCHIVE_MEMBERS_CHECK
+ifneq ($$(strip $$(notdir $(2))),$$(strip $$(shell $$(AR) t $(1) 2>/dev/null)))
+$(1): FORCE
+endif
+endef
+
 # Avoid plain "make" building only the first target encountered, causing confusion
 decoy:
 	@echo Please use \"make all\" to build all the libraries.
@@ -65,13 +87,23 @@ include src/printf/include.mk
 %.o : %.asm
 	$(AS) $(ASFLAGS) -o $@ $<
 
-.PHONY: all install clean clobber
+.PHONY: all install clean clobber FORCE
+
+FORCE:
 
 all: $(UBERLIB) $(LIBS)
 
-$(UBERLIB): $(filter-out **/printf-*.o, $(OBJECTS))
-	$(AR)	$(ARFLAGS) rs $@ $^
-	$(RANLIB) $@
+# The aggregate archive keeps the no-float printf and excludes the soft-float
+# variant: both define the same symbols, and programs that link only
+# -lrosco_m68k (e.g. tests/uberlib-test) have always resolved printf to the
+# no-float object. Floating-point printf needs -lprintf-softfloat linked
+# without -lrosco_m68k providing printf first. (filter-out takes % patterns,
+# not shell globs.)
+UBERLIB_OBJECTS := $(filter-out %/printf-softfloat.o,$(OBJECTS))
+$(eval $(call ARCHIVE_MEMBERS_CHECK,$(UBERLIB),$(UBERLIB_OBJECTS)))
+
+$(UBERLIB): $(UBERLIB_OBJECTS)
+	$(ARCHIVE_RECIPE)
 
 install: $(UBERLIB) $(LIBS)
 	$(MKDIR_P) $(INSTALL_INC)

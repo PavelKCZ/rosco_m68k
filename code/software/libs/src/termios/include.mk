@@ -12,24 +12,8 @@ OBJECTS := $(OBJECTS) $(LIBOBJECTS)
 INCLUDES := $(INCLUDES) $(DIR)/include/*
 LIBS := $(LIBS) $(DIR)/$(BINARY)
 
+$(eval $(call ARCHIVE_MEMBERS_CHECK,$(DIR)/$(BINARY),$(LIBOBJECTS)))
 $(DIR)/$(BINARY): $(LIBOBJECTS)
-	$(AR) $(ARFLAGS) rs $@ $^
-	$(RANLIB) $@
+	$(ARCHIVE_RECIPE)
 
-# In addition to normal make install, make all stages termios in build/lib
-# and its public header in build/include. No other library is touched.
-.PHONY: termios-stage termios-clean-stage
-all: termios-stage
-termios-stage: $(INSTALL_LIB)/libtermios.a $(INSTALL_INC)/termios.h
-
-$(INSTALL_LIB)/libtermios.a: $(DIR)/$(BINARY)
-	$(MKDIR_P) $(INSTALL_LIB)
-	cp $< $@
-
-$(INSTALL_INC)/termios.h: $(DIR)/include/termios.h
-	$(MKDIR_P) $(INSTALL_INC)
-	cp $< $@
-
-clean: termios-clean-stage
-termios-clean-stage:
-	$(RM_F) $(INSTALL_LIB)/libtermios.a $(INSTALL_INC)/termios.h
+# libtermios is installed by "make install" like every other library.

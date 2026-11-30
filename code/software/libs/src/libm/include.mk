@@ -22,7 +22,7 @@ CFLAGS+=-Wno-error=maybe-uninitialized
 endif
 endif
 
+$(eval $(call ARCHIVE_MEMBERS_CHECK,$(DIR)/$(BINARY),$(LIBOBJECTS)))
 $(DIR)/$(BINARY): $(LIBOBJECTS)
-	$(AR)	$(ARFLAGS) rs $@ $^
-	$(RANLIB) $@
+	$(ARCHIVE_RECIPE)
 

@@ -9,10 +9,10 @@ Back up your existing `libs/src/termios` first. From `code/software/libs`, extra
 ```sh
 tar -xzf /path/to/libtermios-1.0-libs-install.tar.gz
 make clean
-make all
+make all install
 ```
 
-The **existing** `libs/Makefile` already includes `src/termios/include.mk`; no edit to it is required. `make all` builds `src/termios/libtermios.a` and stages it to `build/lib/libtermios.a`, plus the header to `build/include/termios.h`. This is the actual build layout; `build/lib`, not `build` root, is where rosco_m68k installs archives. `make install` continues to work with the project's standard rules. `make clean` also removes the staged termios archive/header. Other libraries are unchanged.
+The **existing** `libs/Makefile` already includes `src/termios/include.mk`; no edit to it is required. `make all` builds `src/termios/libtermios.a`; `make install` installs it to `build/lib/libtermios.a` and the header to `build/include/termios.h`, like every other library. This is the actual build layout; `build/lib`, not `build` root, is where rosco_m68k installs archives. `make clean` does not modify the installed files. Other libraries are unchanged.
 
 ## Supported hardware profile
 

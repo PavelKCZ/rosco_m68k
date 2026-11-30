@@ -11,8 +11,8 @@ cd libs
 mv src/termios src/termios.previous
 tar -xzf /path/to/libtermios-1.0-libs-install.tar.gz
 make clean
-make all
+make all install
 # Inspect: ls -l src/termios/libtermios.a build/lib/libtermios.a build/include/termios.h
 ```
 
-**Important:** `make clean` on the top-level libs Makefile removes object files and archives for **all** libraries, as requested. The new include.mk adds cleanup for staged termios artifacts only. If the build fails, restore `src/termios.previous` and the original backup. After verifying success, delete the previous directory if desired.
+**Important:** `make clean` on the top-level libs Makefile removes object files and archives for **all** libraries, as requested. It does not modify the installed `build/` tree; `make install` installs termios together with the other libraries. If the build fails, restore `src/termios.previous` and the original backup. After verifying success, delete the previous directory if desired.
