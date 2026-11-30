@@ -40,6 +40,13 @@ link `-lprintf` instead of `-lprintf-softfloat`.
 **Note 2**: When building with the SDFAT library, you will currently 
 need to disable the warning about unused functions. To do this, add
 `-Wno-unused-function` to your `CFLAGS`.
+
+**Note 3**: The aggregate archive `librosco_m68k.a` contains the
+no-float printf (`printf-nofloat.o`) and not the soft-float variant.
+Static linking takes the first archive that defines a symbol, so
+`-lrosco_m68k -lprintf-softfloat` silently links the no-float printf;
+put `-lprintf-softfloat` before `-lrosco_m68k` when you need
+floating-point formatting.
  
 ## Documentation
 
@@ -72,6 +79,18 @@ make install
 This doesn't install anything globally on your system - it just builds
 all the libraries and makes them available under `libs/build`, where the
 rest of the programs expect to find them.
+
+`make install` copies over the existing `build` directory and does not
+remove files that are no longer produced, and header and compiler-flag
+changes are not tracked as dependencies. For a completely fresh
+installation, or after such changes, run these steps one after another
+(as separate commands, or joined with `&&`):
+
+```
+make clobber
+make all
+make install
+```
 
 You'll probably want to use these libraries in your own code too, so it's
 always worth building them, even if you're not building the examples.

@@ -21,35 +21,44 @@ system and validated on real hardware.
 
 Read `docs/KILO_PORTING_CONTEXT.md` before making changes related to the Kilo port.
 
-## Current state — M2.3 FINAL (committed and pushed, 2026-11-30)
+## Current state — M2.3 FINAL + library maintenance LA0–LA3 (2026-11-30)
 
 - Kilo68k (`code/software/kilo68k/`) is a RAM-only editor with a 128 KiB gap buffer
   (131072 bytes including line separators) and RX servicing fixes RXFIX1–RXFIX3.
   Open and Save are not implemented.
-- Technical reference: `docs/KILO_M23_FINAL_CHECKPOINT.md` and `code/software/kilo68k/README.md`.
-- Git: `feature/kilo-editor` at `4d69549dace18da88acfa5211e3592a69b9f6bca`
-  (tree `f570d3bcb9358ae17c4c86810c46e3191fba7954`), pushed to the fork and verified there;
-  three M2.3 commits on top of `6b55ee2543c0eb5a449fd0ecfde1131320d0bedb`.
-- Resume procedure and expected working-tree state:
-  `/home/pavelk/rosco/KILO68K_POST_M23_RESUME_2026-11-30.md`.
-- Closing evidence: `/home/pavelk/rosco/kilo68k_diag/M23_GITFIN_F5_2026-11-30/M23_GIT_FINALIZATION_CHECKPOINT.md`.
+- Technical references: `docs/KILO_M23_FINAL_CHECKPOINT.md` (editor, historical M2.3 record),
+  `docs/KILO_LIBS_LA_CHECKPOINT.md` (library build fix and current library state) and
+  `code/software/kilo68k/README.md`.
+- Library maintenance is technically complete. The libs build recreates archives from exact
+  member lists (LA1/LA1.1), and the working-tree installation `code/software/libs/build/` was
+  rebuilt cleanly and verified (LA2).
+- Git: branch `feature/kilo-editor`, pushed to the fork. The M2.3 code baseline is
+  `4d69549dace18da88acfa5211e3592a69b9f6bca`, and the library maintenance commits are on top of
+  it. The current HEAD, the remote state and the expected working-tree state are recorded in
+  the resume document `/home/pavelk/rosco/KILO68K_POST_LA_RESUME_2026-11-30.md`.
 
 ### Verified build identities
 
 | Build | Image | Status |
 | --- | --- | --- |
-| Clean Source Build (committed sources, libraries built from them) | 9736 B, SHA-256 `c92fc8dc6b257ff7d7844c4559dc31c70bd2061088510073b85446e1ca44f1bc`, CRC-32 `0xCF2C576F` | reproducible; **not tested on hardware** |
-| Historical Reference Reproduction (same, plus the archived historical `libm.a`) | **KM23R3.BIN**, 9736 B, SHA-256 `3a39f5a5384ca63d81bb3ec2466e9883a9db28dbcd54b0fcaa7269e82ef12389`, CRC-32 `0xF554075B` | hardware-validated (12/12) |
+| Clean Source Build (committed sources, libraries built from them) — **normal development baseline** | 9736 B, SHA-256 `c92fc8dc6b257ff7d7844c4559dc31c70bd2061088510073b85446e1ca44f1bc`, CRC-32 `0xCF2C576F` | reproducible; basic hardware smoke test 8/8 PASS (`KMLA2.BIN`, LA3, operator-reported) |
+| Historical Reference Reproduction (same, plus the archived historical `libm.a`) | **KM23R3.BIN**, 9736 B, SHA-256 `3a39f5a5384ca63d81bb3ec2466e9883a9db28dbcd54b0fcaa7269e82ef12389`, CRC-32 `0xF554075B` | comprehensive M2.3 hardware validation (12/12) |
 
-The historical `libm.a` (1928814 B, SHA-256 `61a037e79359bd492ed2677566c49decf7cf015592517ba50fc9caea89f48acb`)
-is an archived reproduction input outside Git, not a project dependency. Never add it to Git.
+The historical contaminated `libm.a` (1928814 B, SHA-256
+`61a037e79359bd492ed2677566c49decf7cf015592517ba50fc9caea89f48acb`) is no longer installed. It is
+preserved outside Git only as historical reproduction and rollback evidence. Use it only for an
+explicitly authorized historical reproduction, and never add it to Git.
 
 ### Validation actually performed
 
 - Offline: host C tests 96/96 and SYNCFIX2 sender tests 47/47 (143/143), CAP128 tools 18/18.
 - Hardware (operator, real MC68010): KM23R3 12/12 PASS — H3-C1–C10, DIAG1 Stage 1, CAP128
   (128 KiB fill, gap moves of 131072 and 65472 B), zero detected data losses.
-- Committed-tree builds: clean build and historical reproduction both reproduced.
+- Hardware (operator): the clean image `KMLA2.BIN` passed a basic smoke test 8/8 (startup, editing,
+  navigation, short paste, gap moves, autorepeat, exit and relaunch). No log or screenshots
+  were provided; this does not repeat the comprehensive M2.3 validation.
+- Library builds: isolated builds and the working-tree installation are code-identical to the
+  clean reference; Kilo68k built against them reproduces the clean image and stripped ELF.
 - Limits: content checked via screens and a host model, not a direct RAM read; no flow
   control and the 512-byte RX FIFO overflow is fatal; maximum throughput and DUART overrun
   were not measured.
@@ -65,11 +74,9 @@ is an archived reproduction input outside Git, not a project dependency. Never a
 
 ## Next development priorities (not yet authorized)
 
-1. Targeted hardware smoke test of the Clean Source Build image.
-2. Library archive build audit (stale objects in installed archives, see the M2.3 checkpoint).
-3. File I/O capability audit (`sdfat.h`, `basicio.h`, `machine.h`, M3.1 profile).
-4. Safe read-only Open implementation.
-5. Save implementation only after write-path reliability is established.
+1. File I/O capability audit (`sdfat.h`, `basicio.h`, `machine.h`, M3.1 profile).
+2. Safe read-only Open implementation.
+3. Save implementation only after write-path reliability is established.
 
 Do not assume working POSIX file operations or safe FAT write semantics.
 
@@ -116,8 +123,8 @@ rewritten only to meet this policy. Do not translate upstream rosco_m68k sources
 
 Both modes use a new, empty isolated directory under `/tmp`, build the libraries inside that tree
 (`make -C <tree>/code/software/libs all install`) and then the application
-(`make -C <tree>/code/software/kilo68k ROSCO_M68K_DIR=<tree>`). Never build in the working tree and never
-depend on the working tree's installed `code/software/libs/build/` (it contains a stale `libm.a`).
+(`make -C <tree>/code/software/kilo68k ROSCO_M68K_DIR=<tree>`). Never build in the working tree
+and never depend on the working tree's installed `code/software/libs/build/` for evidence builds.
 
 - **Development Build** — for an authorized development task: extract the appropriate committed
   baseline with `git archive`, then overlay only explicitly identified, task-related working files.
@@ -126,8 +133,16 @@ depend on the working tree's installed `code/software/libs/build/` (it contains 
 - **Committed Tree Verification** — for verification of a committed revision: `git archive` of the
   exact commit, without any working-tree overlay.
 
-Use cleanly built libraries by default. A historical reference reproduction may use the archived
-historical `libm.a` only when explicitly authorized, and must be documented as such.
+Use cleanly built libraries; this is the normal baseline. A historical reference reproduction
+with the archived historical `libm.a` is an explicit exception that needs authorization and must be
+documented as such.
+
+Library build notes (details in `docs/KILO_LIBS_LA_CHECKPOINT.md`):
+- for a fresh library installation run `make clobber`, `make all` and `make install` as
+  sequential commands (or joined with `&&`), not as one combined make invocation;
+- header and compiler-flag dependencies are not tracked;
+- `librosco_m68k.a` contains only the no-float printf, so link order decides which printf
+  is used.
 
 Within an approved development task, relevant builds and offline tests do not need separate
 authorization.

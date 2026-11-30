@@ -85,9 +85,17 @@ make -C code/software/libs all install
 make -C code/software/kilo68k
 ```
 
-In a fresh checkout these commands produce the Clean Source Build image (see
-"Build reproducibility" below), not the hardware-validated KM23R3. A library
-build directory left over from earlier builds may contain stale archives.
+These commands produce the Clean Source Build image (see "Build
+reproducibility" below), not the historical KM23R3. The library rules recreate
+every archive from its exact member list (see
+[docs/KILO_LIBS_LA_CHECKPOINT.md](../../../docs/KILO_LIBS_LA_CHECKPOINT.md)).
+For a completely fresh library installation, run the steps sequentially:
+
+```sh
+make -C code/software/libs clobber && \
+make -C code/software/libs all && \
+make -C code/software/libs install
+```
 
 The Makefile forces CPU/ARCH/TUNE 68010 and uses the local startup
 `kilo_start.asm` (relocation from load address 0x40000 to run address 0x2000,
@@ -131,18 +139,23 @@ the development working tree were byte-identical.
 ### Build reproducibility
 
 Two builds are distinguished; details in
-[docs/KILO_M23_FINAL_CHECKPOINT.md](../../../docs/KILO_M23_FINAL_CHECKPOINT.md).
+[docs/KILO_M23_FINAL_CHECKPOINT.md](../../../docs/KILO_M23_FINAL_CHECKPOINT.md)
+and, for the current library state,
+[docs/KILO_LIBS_LA_CHECKPOINT.md](../../../docs/KILO_LIBS_LA_CHECKPOINT.md).
+The Clean Source Build is the normal development baseline.
 
 | | Clean Source Build | Historical Reference Reproduction |
 | --- | --- | --- |
 | Inputs | committed sources; all libraries built from them in a fresh tree | the same, except that the archived historical `libm.a` replaces the freshly built one |
 | Image | 9736 B, SHA-256 `c92fc8dc6b257ff7d7844c4559dc31c70bd2061088510073b85446e1ca44f1bc`, CRC-32 `0xCF2C576F` | **KM23R3.BIN**, 9736 B, SHA-256 `3a39f5a5384ca63d81bb3ec2466e9883a9db28dbcd54b0fcaa7269e82ef12389`, CRC-32 `0xF554075B` |
 | Reproduction | reproduced in independent isolated builds | byte-identical to the archived KM23R3 |
-| Hardware | **not tested on physical hardware** | **hardware-validated**: 12/12 runs passed |
+| Hardware | basic hardware smoke test **8/8 PASS** (image `KMLA2.BIN`, LA3, operator-reported); no capacity or throughput testing | **hardware-validated**: 12/12 runs passed (comprehensive M2.3 validation) |
 
 The historical `libm.a` (1928814 B, SHA-256
 `61a037e79359bd492ed2677566c49decf7cf015592517ba50fc9caea89f48acb`) is an archived
 reproduction input, not a normal project dependency, and is not stored in Git.
+It is no longer installed in the working tree; it is used only for an explicitly
+authorized historical reproduction.
 Before commit `c4a6745`, the libm source list in
 `code/software/libs/src/libm/include.mk` was `find . -name "*.c"`, so the archive
 installed at that time also contained objects of other libraries; the linker takes
@@ -151,8 +164,10 @@ The two images differ in 335 bytes; the application code is byte-identical at th
 same addresses. The SHA-256 of this `libm.a` was not recorded when KM23R3 was
 built; its identity is supported by an independently archived copy and by the
 byte-exact reproduction of KM23R3. The clean image is equivalent at instruction
-level after address normalisation, but its functional equivalence has not been
-demonstrated on hardware.
+level after address normalisation. A basic hardware smoke test of the clean
+image (start, editing, navigation, short paste, gap moves, autorepeat, exit and
+relaunch) passed 8/8 according to the operator; the comprehensive M2.3 hardware
+validation (H3-C1–C10, DIAG1, CAP128) applies only to KM23R3.
 
 ## Known limitations
 
