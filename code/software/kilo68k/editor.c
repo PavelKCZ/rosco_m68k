@@ -2,6 +2,7 @@
  * Copyright (c) 2016, Salvatore Sanfilippo <antirez at gmail dot com>
  * BSD-2-Clause: copyright, conditions and disclaimer retained in LICENSE.
  */
+#include <stddef.h>
 #include "editor.h"
 #include "terminal.h"
 
@@ -119,6 +120,7 @@ static void reset_state(struct editor *e) {
     e->cy = e->cx = e->rowoff = e->coloff = 0;
     e->line_start = e->top_start = 0;
     e->diagnostic = EDITOR_DIAG_READY;
+    e->dirty = 0;
 }
 
 int editor_init(struct editor *e, char *storage, uint32_t capacity) {
@@ -130,7 +132,19 @@ int editor_init(struct editor *e, char *storage, uint32_t capacity) {
     e->line_count = 1;
     e->line_length = 0;
     reset_state(e);
+    e->message_cursor = 0;
+    e->message = NULL;
+    e->filename = NULL;
     return 0;
+}
+
+void editor_set_message(struct editor *e, const char *message, uint8_t cursor) {
+    e->message = message;
+    e->message_cursor = message ? cursor : 0;
+}
+
+void editor_set_filename(struct editor *e, const char *filename) {
+    e->filename = filename;
 }
 
 /* Walk forward count lines from the start of a line; -1 if the document
@@ -265,15 +279,17 @@ static int move_down(struct editor *e) {
 }
 
 int editor_key(struct editor *e, int key) {
-    int changed = 0;
+    int changed = 0, modified = 0;
     if (!state_valid(e)) return -1;
     if (key == KEY_ENTER) {
         /* A rejection only changes the diagnostic (1 if it changed). */
         if (editor_length(e) == e->capacity) return split_line(e);
         changed = split_line(e);
+        modified = 1;
     } else if (key >= 32 && key <= 126) {
         if (editor_length(e) == e->capacity) return reject(e, EDITOR_DIAG_DOCUMENT_FULL);
         changed = insert_byte(e, (char)key);
+        modified = 1;
     } else {
         switch (key) {
         case KEY_UP:
@@ -294,24 +310,24 @@ int editor_key(struct editor *e, int key) {
             changed = e->cx != e->line_length; e->cx = e->line_length; break;
         case KEY_BACKSPACE:
             if (!e->cx) {
-                if (e->cy) changed = join_previous(e);
+                if (e->cy) { changed = join_previous(e); modified = 1; }
                 break;
             }
             if (move_gap(e, e->line_start + e->cx) < 0) return -1;
             --e->gap_start;
             --e->cx;
             --e->line_length;
-            changed = 1;
+            changed = modified = 1;
             break;
         case KEY_DELETE:
             if (e->cx == e->line_length) {
-                if (e->cy + 1U < e->line_count) changed = join_next(e);
+                if (e->cy + 1U < e->line_count) { changed = join_next(e); modified = 1; }
                 break;
             }
             if (move_gap(e, e->line_start + e->cx) < 0) return -1;
             ++e->gap_end;
             --e->line_length;
-            changed = 1;
+            changed = modified = 1;
             break;
         default: break;
         }
@@ -319,6 +335,7 @@ int editor_key(struct editor *e, int key) {
     if (changed < 0) return -1;
     /* Any actual document or cursor change clears the diagnostic. */
     if (changed) {
+        if (modified) e->dirty = 1;
         e->diagnostic = EDITOR_DIAG_READY;
         if (update_offsets(e) < 0) return -1;
     }
@@ -452,6 +469,37 @@ static int coordinate(unsigned int n) {
     return append(digits, 1);
 }
 
+/* O2: up to EDITOR_MESSAGE_MAX printable characters of a row-25 string. */
+static int message_text(const char *s) {
+    unsigned int n = 0;
+    while (s[n] && n < EDITOR_MESSAGE_MAX) {
+        if (!printable(s[n])) return -1;
+        ++n;
+    }
+    return append(s, n);
+}
+
+/* O2: "FILE <name>[ (MODIFIED)] - Ctrl-Q discards", at most 79 characters.
+ * A longer name keeps its tail behind "...". */
+#define FILE_NAME_ROOM 45U
+static int file_line(const struct editor *e) {
+    const char *name = e->filename;
+    unsigned int n = 0;
+    while (name[n]) {
+        if (!printable(name[n])) return -1;
+        ++n;
+    }
+    if (literal("FILE ") < 0) return -1;
+    if (n > FILE_NAME_ROOM) {
+        if (literal("...") < 0) return -1;
+        name += n - (FILE_NAME_ROOM - 3U);
+        n = FILE_NAME_ROOM - 3U;
+    }
+    if (append(name, n) < 0) return -1;
+    if (e->dirty && literal(" (MODIFIED)") < 0) return -1;
+    return literal(" - Ctrl-Q discards");
+}
+
 static int cup(unsigned int row, unsigned int column) {
     if (row < 1 || row > 25 || column < 1 || column > EDITOR_COLS) return -1;
     if (literal("\033[") < 0 || coordinate(row) < 0 || literal(";") < 0 ||
@@ -527,13 +575,21 @@ int editor_render(const struct editor *e) {
         return -1;
     /* One service covers both after status and before warning. */
     if (terminal_service_rx() < 0) return -1;
-    if (cup(25, 1) < 0 || literal("\033[2K") < 0 ||
-        literal("RAM ONLY - Ctrl-Q exits immediately and discards all text.") < 0)
+    if (cup(25, 1) < 0 || literal("\033[2K") < 0) return -1;
+    if (e->message) {
+        if (message_text(e->message) < 0) return -1;
+    } else if (e->filename) {
+        if (file_line(e) < 0) return -1;
+    } else if (literal("RAM ONLY - Ctrl-Q exits immediately and discards all text.") < 0)
         return -1;
     if (terminal_service_rx() < 0) return -1;
-    if (cup(screen_row, screen_column) < 0 || literal("\033[?25h") < 0) return -1;
-    /* Bound: 10 + 2084 + (11 + 76) + 69 + 14 = 2264 for 7-digit numbers.
-     * No ED/CR/LF, padding, colors, or variable user messages are emitted.
+    if (e->message_cursor) {
+        if (cup(25, e->message_cursor) < 0) return -1;
+    } else if (cup(screen_row, screen_column) < 0) return -1;
+    if (literal("\033[?25h") < 0) return -1;
+    /* Bound: 10 + 2084 + (11 + 76) + (11 + 79) + 14 = 2285 for 7-digit
+     * numbers; row 25 holds at most EDITOR_MESSAGE_MAX characters (the RAM-only
+     * warning has 58). No ED/CR/LF, padding or colors are emitted.
      * Assemble everything before issuing any write, including on errors. */
     if (frame_length > EDITOR_FRAME_BOUND) return -1;
     if (terminal_service_rx() < 0) return -1;

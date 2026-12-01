@@ -13,5 +13,6 @@ endif
 
 include $(ROSCO_M68K_DIR)/code/software/software.mk
 
-# Existing libm provides __errno used by libtermios.
-EXTRA_LIBS = -ltermios -lm
+# Existing libm provides __errno used by libtermios. libsdfat provides the
+# read-only Open path (fileio.c); software.mk appends -lprintf -lcstdlib ...
+EXTRA_LIBS = -ltermios -lm -lsdfat

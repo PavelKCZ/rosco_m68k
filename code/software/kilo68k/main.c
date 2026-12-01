@@ -1,5 +1,7 @@
 /* Kilo68k M2.3 (128 KiB gap buffer), BSD-2-Clause; see LICENSE. */
+#include <stddef.h>
 #include "editor.h"
+#include "open.h"
 #include "terminal.h"
 
 #define INPUT_BATCH_BYTES 64U
@@ -47,6 +49,20 @@ int kmain(void) {
             if (input == TERMINAL_INPUT_EVENT) {
                 int result;
                 if (key == KEY_QUIT) { failed = 0; goto cleanup; }
+                /* O2: a row-25 message stays until the next key event. */
+                if (document.message) {
+                    editor_set_message(&document, NULL, 0);
+                    dirty = 1;
+                }
+                /* O2: Open is a barrier; it ends the batch, consumes its own
+                 * input and discards what arrived during the blocking read. */
+                if (key == KEY_OPEN) {
+                    int status = open_command(&document);
+                    if (status < 0) goto cleanup;
+                    if (status > 0) { failed = 0; goto cleanup; }
+                    dirty = 1;
+                    break;
+                }
 #ifdef KILO_RX_DIAGNOSTICS
                 /* Commands are ordered barriers, with no prefetch before
                  * reset eligibility or diagnostic snapshot evaluation. */

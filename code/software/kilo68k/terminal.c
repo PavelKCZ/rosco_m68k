@@ -3,7 +3,10 @@
 #include "terminal.h"
 #include "d07_diag.h"
 
-enum parser_state { INPUT, ESCAPE, CSI, SS3, DISCARD, QUIET };
+/* HOLD (O3.1): after a blocking operation every byte is ignored, Ctrl-Q and
+ * ESC included, until a timed read times out. QUIET (unknown ESC family)
+ * keeps the historical Ctrl-Q/ESC priority. */
+enum parser_state { INPUT, ESCAPE, CSI, SS3, DISCARD, QUIET, HOLD };
 static enum parser_state state;
 static unsigned char sequence[16];
 static unsigned int used;
@@ -129,6 +132,32 @@ int terminal_service_rx(void) {
     return failed ? -1 : 0;
 }
 
+int terminal_escape_pending(void) {
+    return ready && !transport_error && state == ESCAPE;
+}
+
+int terminal_service_discard(void *context) {
+    (void)context;
+    rx_head = rx_count = 0;
+    if (terminal_service_rx() < 0) return -1;
+    rx_head = rx_count = 0;
+    return 0;
+}
+
+int terminal_discard_input(void) {
+    unsigned int round;
+    if (!ready || transport_error) return -1;
+    for (round = 0; round < TERMINAL_DISCARD_ROUNDS; ++round) {
+        rx_head = rx_count = 0;
+        if (terminal_service_rx() < 0) return -1;
+        if (!rx_count) break;
+    }
+    rx_head = rx_count = 0;
+    state = HOLD;
+    used = 0;
+    return 0;
+}
+
 int terminal_write(const char *data, unsigned int count) {
     int failed = 0;
     if (!ready || transport_error) return -1;
@@ -235,13 +264,15 @@ static int decode(void) {
 }
 
 static void parser_timeout(void) {
-    if (state == ESCAPE || state == QUIET) state = INPUT;
+    if (state == ESCAPE || state == QUIET || state == HOLD) state = INPUT;
     else if (state == CSI || state == SS3) state = DISCARD;
     /* Incomplete CSI/SS3 stays quarantined until a final byte or ESC. */
 }
 
 static enum terminal_input_result parse_byte(unsigned char c, int *key) {
     *key = KEY_NONE;
+    /* O3.1: checked before Ctrl-Q and ESC; leaves only via parser_timeout. */
+    if (state == HOLD) return TERMINAL_INPUT_PROGRESS;
     if (c == 17) { *key = KEY_QUIT; return TERMINAL_INPUT_EVENT; }
     if (c == 27) {
         state = ESCAPE;
@@ -258,6 +289,8 @@ static enum terminal_input_result parse_byte(unsigned char c, int *key) {
 #endif
         if (c == 13) *key = KEY_ENTER; /* Raw CR; LF is always ignored. */
         else if (c == 8 || c == 127) *key = KEY_BACKSPACE;
+        else if (c == 15) *key = KEY_OPEN;   /* O2: Ctrl-O */
+        else if (c == 21) *key = KEY_CLEAR;  /* O2: Ctrl-U */
         else if (c >= 32 && c <= 126) *key = c;
     } else if (state == ESCAPE) {
         if (c == '[') state = CSI;

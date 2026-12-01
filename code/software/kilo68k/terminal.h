@@ -5,7 +5,9 @@
 
 enum terminal_key {
     KEY_NONE = 256, KEY_LEFT, KEY_RIGHT, KEY_UP, KEY_DOWN,
-    KEY_HOME, KEY_END, KEY_BACKSPACE, KEY_DELETE, KEY_QUIT, KEY_ENTER
+    KEY_HOME, KEY_END, KEY_BACKSPACE, KEY_DELETE, KEY_QUIT, KEY_ENTER,
+    /* O2: Ctrl-O (0x0F) and Ctrl-U (0x15) in the input state. */
+    KEY_OPEN, KEY_CLEAR
 };
 
 enum terminal_input_result {
@@ -45,6 +47,23 @@ int terminal_write(const char *data, unsigned int count);
  * No TX, parsing, dispatch or document changes. 0 success, -1 latched error.
  * Attempts timed-mode restoration on every mode-switch/pump error path. */
 int terminal_service_rx(void);
+
+/* O2 Open support. */
+/* 1 while the parser holds a lone ESC that a timed-read timeout would turn
+ * back into the input state; lets a prompt recognise the Esc key. */
+int terminal_escape_pending(void);
+/* Service callback for blocking operations: pumps RX like
+ * terminal_service_rx and drops every queued byte (no FIFO overflow, no
+ * later replay). context is unused. 0 success, -1 latched error. */
+int terminal_service_discard(void *context);
+/* Discard boundary after a blocking operation: drains at most
+ * TERMINAL_DISCARD_ROUNDS service rounds (16 bytes each) of pending input,
+ * empties the FIFO and puts the parser in its hold state, in which every
+ * byte (Ctrl-Q and ESC included) is ignored until a timed read times out
+ * (an idle line for about 0.1 s with an empty FIFO; polling never ends it).
+ * Never waits for the line to become idle. 0 success, -1 latched error. */
+#define TERMINAL_DISCARD_ROUNDS 32U
+int terminal_discard_input(void);
 
 #ifdef KILO_RX_DIAGNOSTICS
 #include <stdint.h>

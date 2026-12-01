@@ -23,8 +23,13 @@
  * update_offsets scanned a departing top line of >= ~23 bytes unserviced. */
 #define EDITOR_SCAN_SERVICE_BYTES 16U
 /* Exact upper bound of one rendered frame for this layout and the status
- * format, for any capacity <= EDITOR_MAX_CAPACITY. */
-#define EDITOR_FRAME_BOUND 2264U
+ * format, for any capacity <= EDITOR_MAX_CAPACITY. O2: row 25 may carry up
+ * to EDITOR_MESSAGE_MAX characters instead of the fixed 58-character
+ * warning (+21 bytes: 2264 -> 2285). */
+#define EDITOR_FRAME_BOUND 2285U
+/* Maximum characters on row 25 (column 80 of the last row is never written,
+ * so the terminal cannot scroll). */
+#define EDITOR_MESSAGE_MAX 79U
 
 enum editor_diagnostic {
     EDITOR_DIAG_READY = 0,
@@ -47,21 +52,37 @@ struct editor {
     uint32_t rowoff, coloff;
     uint32_t top_start;
     uint8_t diagnostic;
+    /* O2: 1 after a content change since init or the last editor_load. */
+    uint8_t dirty;
+    /* O2: row 25 shows message (prompt or command result) if non-NULL, else
+     * the file line if filename is non-NULL, else the RAM-only warning.
+     * message_cursor 1..80 puts the cursor on row 25; 0 keeps it in the
+     * document. The strings are owned by the caller. */
+    uint8_t message_cursor;
+    const char *message;
+    const char *filename;
 };
 
 /* 0 on success; -1 for NULL storage or capacity outside 1..MAX. */
 int editor_init(struct editor *e, char *storage, uint32_t capacity);
 /* -1 = invalid state or RX service failure, 1 = display changed,
  * 0 = unchanged. Quit is handled by main. Up/Down clamp cx without a
- * preferred column; Left/Right/Home/End stay within the current line. */
+ * preferred column; Left/Right/Home/End stay within the current line.
+ * Inserting or deleting text (characters or line separators) sets dirty;
+ * movement, no-ops and DOCUMENT FULL rejections do not. */
 int editor_key(struct editor *e, int key);
+/* Row-25 message (NULL to clear) and cursor column (0 = document cursor).
+ * At most EDITOR_MESSAGE_MAX printable characters are shown. */
+void editor_set_message(struct editor *e, const char *message, uint8_t cursor);
+/* Name shown on row 25 when no message is set (NULL = RAM-only warning). */
+void editor_set_filename(struct editor *e, const char *filename);
 int editor_render(const struct editor *e);
 
 /* Number of stored text bytes (including separators). */
 uint32_t editor_length(const struct editor *e);
 /* Replace the whole document. Bytes must be 0x20..0x7E or '\n'. On any
  * invalid byte or length > capacity returns -1 and leaves the document
- * unchanged. Cursor and view are reset to the start. */
+ * unchanged. Cursor and view are reset to the start; dirty is cleared. */
 int editor_load(struct editor *e, const char *data, uint32_t length);
 /* Copy up to count logical bytes starting at offset; returns bytes copied. */
 uint32_t editor_read(const struct editor *e, uint32_t offset, char *out, uint32_t count);
