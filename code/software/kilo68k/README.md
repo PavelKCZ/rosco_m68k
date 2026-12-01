@@ -1,19 +1,29 @@
-# Kilo68k M2.3 FINAL — RAM-only editor with a 128 KiB gap buffer (hardware-validated)
+# Kilo68k — 128 KiB gap-buffer editor with read-only SD file Open (hardware-validated)
 
-**Status as of 2026-11-29: M2.3 FINAL.** The stage is functionally complete and
-validated on a real rosco_m68k with an MC68010 CPU (reference image KM23R3, see
-below). Detailed technical checkpoint:
-[docs/KILO_M23_FINAL_CHECKPOINT.md](../../../docs/KILO_M23_FINAL_CHECKPOINT.md).
+**Status as of 2026-12-01: M2.3 FINAL + read-only file Open (FIO0–FIO-O4).**
+- The M2.3 editor is validated on a real rosco_m68k with an MC68010 CPU
+  (reference image KM23R3, see below).
+- The read-only SD/FAT Open command (Ctrl-O) is hardware-validated with the image
+  `KMOPR1.BIN` (see "Read-only file Open").
+
+Technical checkpoints:
+- [docs/KILO_M23_FINAL_CHECKPOINT.md](../../../docs/KILO_M23_FINAL_CHECKPOINT.md)
+  (editor);
+- [docs/KILO_FIO_OPEN_CHECKPOINT.md](../../../docs/KILO_FIO_OPEN_CHECKPOINT.md)
+  (file Open);
+- [docs/KILO_LIBS_LA_CHECKPOINT.md](../../../docs/KILO_LIBS_LA_CHECKPOINT.md)
+  (libraries).
 The sections under the heading "History of earlier stages" describe older models
 (64×256, LINE FULL, status `Row 001/001 Len …`) and are not the current state.
 
 ## Purpose and scope
 
 A standalone MC68010 application derived from the Kilo editor (antirez), without
-curses. It edits one document **in RAM only** over a serial terminal (ANSI/VT100).
-**Open and Save are not implemented**: a document can be neither loaded from a
-file nor saved; Ctrl+Q exits immediately and discards the text. There is no
-search, no syntax highlighting, no heap and no file I/O.
+curses. It edits one document in RAM over a serial terminal (ANSI/VT100).
+- A text file can be **opened read-only** from the SD card (Ctrl-O).
+- **Save is not implemented**, and neither are write, truncate, rename or delete.
+  Ctrl+Q exits immediately and discards the text.
+- There is no search, no syntax highlighting and no heap.
 
 ## Features and keys
 
@@ -25,12 +35,18 @@ search, no syntax highlighting, no heap and no file I/O.
 | Delete | CSI `3~` | delete to the right; at the end of a line, join with the next line |
 | Arrows | CSI/SS3 `A/B/C/D` | Up/Down without a preferred column (cx is clamped); Left/Right only within the line |
 | Home / End | CSI/SS3 `H/F`, CSI `1~`/`7~`, `4~`/`8~` | start / end of the current line |
+| Ctrl+O | 0x0F | open a file read-only from the SD card (see below) |
 | Ctrl+Q | 0x11 | exit immediately; the text is discarded |
 
 Screen 80×25: rows 1–23 show the document (minimal vertical and horizontal
 viewport scrolling), row 24 is the status
 `Row cy+1/lines Col cx/length Used bytes/capacity | READY` or `| DOCUMENT FULL`,
-row 25 is the persistent warning `RAM ONLY - Ctrl-Q exits immediately and discards all text.`
+row 25 shows one of the following, in order of priority:
+1. a prompt or command result (at most 79 characters);
+2. after a successful Open, `FILE <path> [(MODIFIED)] - Ctrl-Q discards`;
+3. otherwise the warning `RAM ONLY - Ctrl-Q exits immediately and discards all text.`
+
+Without an Open, every frame is byte-identical to M2.3.
 Lines longer than 80 characters are shown only within the visible column window.
 
 ## Gap buffer and capacity
@@ -46,8 +62,11 @@ Lines longer than 80 characters are shown only within the visible column window.
 - A full document rejects a character and Enter atomically: only the
   `DOCUMENT FULL` indication changes (a redraw happens only when it changes);
   deletion and movement keep working and freed space can be reused.
-- API for a future Open/Save: `editor_load`, `editor_read`, `editor_length`,
-  `editor_goto`; `editor_check` is an O(n) consistency check for tests.
+- Document API: `editor_load` (used by Open; clears the dirty flag),
+  `editor_read`, `editor_length` and `editor_goto`. `editor_check` is an O(n)
+  consistency check for tests.
+- A dirty flag is set by every content change (insert, split, join, delete). It
+  is not set by movement, no-ops or `DOCUMENT FULL` rejections.
 
 ## Input, RX servicing and libtermios 1.0
 
@@ -55,7 +74,7 @@ The application uses **libtermios 1.0** (`code/software/libs/src/termios/`,
 unchanged): raw mode, VMIN/VTIME, reads and writes through `rosco_termios_*`.
 The firmware reads the DUART by polling (no RX interrupt). The editor processes
 input in batches of at most 64 bytes; after a batch with a change, the whole frame
-(≤ 2264 B) is assembled in memory and sent. Bytes received meanwhile are stored in
+(≤ 2285 B, `EDITOR_FRAME_BOUND`) is assembled in memory and sent. Bytes received meanwhile are stored in
 a 512 B software FIFO (`terminal_service_rx`, at most 16 reads per service); while
 the frame is being sent, RX is serviced after every byte. A FIFO overflow is fatal:
 the application exits with `Kilo68k: error; RAM text discarded`. No flow control
@@ -100,7 +119,7 @@ make -C code/software/libs install
 The Makefile forces CPU/ARCH/TUNE 68010 and uses the local startup
 `kilo_start.asm` (relocation from load address 0x40000 to run address 0x2000,
 a 32 KiB stack reserve checked before the first RAM write) and the libraries
-`-ltermios -lm`. The output `kilo68k.bin` is copied to the SD card and started
+`-ltermios -lm -lsdfat`. The output `kilo68k.bin` is copied to the SD card and started
 from the firmware SD menu. Diagnostic variants (`KILO_RX_DIAGNOSTICS`, D07) are
 selected through `EXTRA_CFLAGS` and are not part of the reference image.
 
@@ -110,7 +129,76 @@ Host tests (native compilation of the production sources with a mock termios):
 make -C code/software/kilo68k/tests test sanitize
 make -C code/software/kilo68k/tests test-diagnostics sanitize-diagnostics
 make -C code/software/kilo68k/tests test-rxfix3 sanitize-rxfix3
+make -C code/software/kilo68k/tests test-fileio sanitize-fileio
+make -C code/software/kilo68k/tests test-open sanitize-open
 ```
+
+`test-fileio` checks the loading core against a mocked SD/FAT layer.
+`test-open` runs the real `kmain`, terminal, editor, Open and file layers
+against scripted termios and SD/FAT mocks.
+
+## Read-only file Open
+
+**Opening a file (Ctrl-O):**
+- If the document is modified, the editor first asks `Discard changes? (y/n)`.
+  `n` or Esc gives `OPEN CANCELLED`.
+- Row 25 then shows the prompt `Open file: `. It is prefilled with the last
+  successfully opened path; long paths show their tail with a `<` marker.
+- Prompt keys:
+  - printable characters edit the path;
+  - Backspace deletes, Ctrl-U clears;
+  - Enter opens, Esc cancels;
+  - Ctrl-Q exits the editor.
+- Paths are absolute, for example `/KOTEST/LF.TXT`, at most 255 characters. Long
+  file names and subdirectories work.
+
+**Loading (`fileio.c`):**
+- The SD card is initialised through the firmware and the FAT volume is attached
+  read-only (`fl_attach_media(read, NULL)`; no write callback). Files are opened
+  with mode `"r"`.
+- The file is read in 512-byte chunks into a static 128 KiB staging buffer.
+- CRLF and CR are normalised to LF.
+- Accepted bytes are 0x20–0x7E and LF. Up to 131 072 B of normalised text are
+  accepted.
+- The document is replaced only after the whole file has been read and
+  validated.
+
+**Results:**
+- On success row 25 shows `OPENED <n> B RAW=<crc32> DOC=<crc32>`: the
+  normalised size and zlib-compatible CRC-32 values of the raw file and of the
+  document.
+- On any failure it shows `OPEN FAILED: <reason>; TEXT UNCHANGED`. The document,
+  cursor and dirty flag are kept. Example reasons:
+  - `CANNOT OPEN FILE`;
+  - `IS A DIRECTORY`;
+  - `FILE TOO LARGE (LIMIT 131072 B)`;
+  - `UNSUPPORTED BYTE 0x09 AT OFFSET 4`;
+  - `SD INIT FAILED`, `FAT MOUNT FAILED`, `READ ERROR`.
+- A serial failure during or after Open is fatal (normal error exit).
+
+**Input during and after Open:**
+- Open blocks the editor; a 128 KiB file took about 11 s on the board.
+- Received bytes are serviced and dropped during the read, so typed keys are
+  intentionally lost and the FIFO cannot overflow.
+- After the read, the parser enters a hold state. Every byte, Ctrl-Q and Esc
+  included, is ignored until the line has been idle for about 0.1 s.
+
+**Hardware validation (FIO-O4, 2026-12-01, operator-performed):**
+- Image `KMOPR1.BIN`: 32 008 B, SHA-256
+  `632ea054514fb0526a8296fd75c83e8b580319260ce3b1ae03e6a2ca6ab155a8`, CRC-32
+  `0xC8408BB3`.
+- Results:
+  - smoke tests S1–S8: 8/8 PASS;
+  - extended tests E1–E18: 18/18 PASS;
+  - input tests E19a and E19c: PASS;
+  - E19b: informative only.
+- Results and CRCs are corroborated by the RX log. The SD-card file comparison
+  is owner-reported.
+- File-level comparison cannot prove that no sector was written; the read-only
+  guarantee rests on the source.
+
+Details, deviations and evidence:
+[docs/KILO_FIO_OPEN_CHECKPOINT.md](../../../docs/KILO_FIO_OPEN_CHECKPOINT.md).
 
 ## Tested configuration
 
@@ -171,7 +259,11 @@ validation (H3-C1–C10, DIAG1, CAP128) applies only to KM23R3.
 
 ## Known limitations
 
-- RAM only: no Open/Save, Ctrl+Q discards the text.
+- No Save (and no write, truncate, rename or delete): Ctrl+Q discards the text.
+- Open accepts only printable ASCII and LF/CRLF/CR text up to 131 072 B. It
+  blocks the editor (about 11 s for 128 KiB) and discards keys typed meanwhile.
+- After Open, input is ignored until about 0.1 s of line silence.
+- Card removal and corrupted media were not tested on hardware.
 - No flow control: sustained input faster than redrawing (roughly 100 B/s with a
   full screen, host-side measurement) fills the FIFO; an overflow is fatal.
   The observed transfer rate is not the editor's maximum throughput; neither the
