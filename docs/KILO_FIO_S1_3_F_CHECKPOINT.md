@@ -5,11 +5,13 @@
   `c3f0337d7cabce292add05d15e5591b8cd48330f`);
 - it is validated on the host, built for the MC68010, and run read-only in the
   development emulator;
-- **physical hardware validation (F4) and target write-path runtime validation are
-  pending.**
+- **physical read-only hardware regression (F4): HW VALIDATED — ACCEPTED WITH
+  PROCEDURAL DEVIATIONS**: 13 test groups PASS, 2 partially satisfied, 0 FAIL (§4).
 
-FIO-S1.3-F is therefore **not closed**. Save is not implemented, and the library is not
-declared safe for general-purpose Save.
+F1–F4 are complete for the integration and read-only regression scope. **Target
+write-path runtime validation (S1.4) is pending.** Physical write paths and Save are not
+validated. Save is not implemented, and the library is not declared safe for
+general-purpose Save.
 
 **Evidence labels:**
 - [H] HOST, executed on the development host;
@@ -17,7 +19,8 @@ declared safe for general-purpose Save.
 - [E] TARGET EMULATOR READ-ONLY RUNTIME: executed in the MAME-based Rosco development
   emulator on the owner's physical firmware 2.43 profile (MC68010 @ 10 MHz, 5 MiB, 38400
   8N1) with a read-only SD image;
-- [P] PHYSICAL HARDWARE: pending.
+- [P] PHYSICAL HARDWARE READ-ONLY RUNTIME: owner-operated on the physical board,
+  corroborated by the serial RX log unless marked owner-reported.
 
 The evidence bundles named below are kept outside Git in the project's diagnostic
 storage.
@@ -73,9 +76,10 @@ Programs that link `libsdfat` must be rebuilt. The layouts of `struct fatfs` and
 | F3-B | one atomic integration commit | `c3f0337` |
 | F3-C | Committed Tree Verification of `c3f0337` | [H][T] binary byte-identical to F1/F2 |
 | F3-D | clean rebuild and installation of the working-tree libraries | [T] verified; binary byte-identical |
+| F3-E | documentation commit `f00a808`, push | checkpoint published |
+| F4 | targeted physical read-only regression of the §3 image (15 test groups) | [P] **HW VALIDATED — ACCEPTED WITH PROCEDURAL DEVIATIONS** (`KILO68K_FIO_S1_3_F4_2026-12-05`, addendum `KILO68K_FIO_S1_3_F4_D1_ADDENDUM_2026-12-05`) |
 
-F3 evidence is prepared for the bundle `KILO68K_FIO_S1_3_F3_2026-12-05`. Its permanent
-preservation is pending at the time of this checkpoint.
+F3 evidence is preserved in the bundle `KILO68K_FIO_S1_3_F3_2026-12-05`.
 
 ## 3. Authoritative Kilo68k image
 | Item | Value |
@@ -93,8 +97,11 @@ The same bytes were produced four times:
 - the F3-D build against a copy of the new working-tree installation;
 - the FIO-S1.3-E target build.
 
-The hardware-validated read-only Open image remains **KMOPR1.BIN** (`632ea054…`,
-[KILO_FIO_OPEN_CHECKPOINT.md](KILO_FIO_OPEN_CHECKPOINT.md)) until F4.
+This image is hardware-regressed for read-only Open within the F4 scope (§4).
+**KMOPR1.BIN** (`632ea054…`, [KILO_FIO_OPEN_CHECKPOINT.md](KILO_FIO_OPEN_CHECKPOINT.md))
+keeps its wider FIO-O4 hardware coverage. For this image, the remaining O4 fixtures
+(CR, MIXED, TRAILCR, EMPTY, nested, SPLIT, OVER, BIGCRLF) were run in the emulator (F2),
+not on hardware.
 
 ## 4. Validation
 ### HOST [H]
@@ -165,6 +172,65 @@ passed. Stack depth was not measured.
 The binary validated here is the integrated binary itself (§3), so this evidence applies
 to commit `c3f0337` unchanged.
 
+### PHYSICAL HARDWARE READ-ONLY RUNTIME [P] (F4, 2026-12-05)
+**Setup:**
+- Board: rosco_m68k, MC68010 @ 10 MHz, 5 MiB, firmware 2.43, firmware SD menu.
+- Terminal: Tera Term, 38400 8N1, binary RX logs.
+- The SD card was the O4 card with the 18 KOTEST fixtures, prepared in Ubuntu. Before
+  the test:
+  - the fixture hashes and the SD menu program were verified;
+  - the §3 image was the only file added, as `KMS13F1.BIN`;
+  - the copy was verified by size, SHA-256 and byte comparison (owner-reported).
+- The SD menu printed `Loaded 35036 bytes in 1.71 sec.; CRC-32=0x07E68F32` on both
+  logged launches.
+
+| Test group | Result |
+|---|---|
+| F4-01 load, CRC and first frame | PASS |
+| F4-02 RAM editing (`Hello`, Backspace → `Hell`) | PASS |
+| F4-03 Open `LF.TXT` (`RAW=DOC=A5626AAD`) | **partial:** Open PASS; dirty confirmation NOT RUN (the document was empty after a reset) |
+| F4-04 unsupported bytes TAB, NUL, DEL, 0xE9 (4/4, text unchanged) | PASS |
+| F4-05 directory rejected | PASS |
+| F4-06 missing file rejected | PASS |
+| F4-07 CRLF Open after the failure (recovery and remount) | PASS |
+| F4-08 long file name | PASS |
+| F4-09 the same file through its **actual 8.3 alias** `ALONGF~1.TXT` (determined on the card; identical result) | PASS |
+| F4-10 `SHORT.TX` | PASS |
+| F4-11 `MAX.TXT`, 131 072 B, `RAW=DOC=4D2D3ED6` | PASS (load time not recorded) |
+| F4-12 input during the blocking Open discarded | PASS: the resulting terminal state was verified (no frame during the Open, text unchanged, no `(MODIFIED)`, no exit); the keyboard stimulus is owner-reported |
+| F4-13 input accepted after the idle gap | **partial:** HOLD recovery PASS (three key effects; `Used` 131072 → 131071 → 131072); the exact prescribed editing sequence is INCONCLUSIVE, because the deletion removed the character left of the cursor and the key pressed is not recorded |
+| F4-14 Ctrl-Q, return to the SD menu | PASS |
+| F4-15 SD file-content inventory before and after the test | PASS: all 112 entries unchanged (identical SHA-256 inventories) |
+
+**Total:** 13 PASS, 2 partially satisfied, 0 FAIL. The owner accepted the result with
+the procedural deviations below; F4-03 and F4-13 are not repeated.
+
+**Procedural deviations:**
+- **D1:** a cold reboot after the first logged launch, before any input. Owner-confirmed
+  as an intentional reset.
+- **D2:** the terminal was closed accidentally, and the board was reset and the image
+  relaunched without capture. The candidate identity in the second log session relies on
+  the owner's confirmation: that session has no loader line, and `KMOPR1.BIN` on the same
+  card behaves identically in these tests.
+- **Card preparation:**
+  - the card was mounted read-write by the desktop automounter;
+  - no `fsck` was run;
+  - the inventories hold file content (SHA-256) only.
+- **Missing records:**
+  - no screenshots;
+  - no `MAX.TXT` load time.
+
+**New coverage:** opening a long-name file through its 8.3 alias was not demonstrated in
+the emulator; F4-09 validates it on hardware.
+
+**Limits:**
+- The RX log records terminal output only: no key presses and no timing.
+- The inventory comparison does not prove FAT-metadata or sector-level immutability.
+- Kilo68k's read-only access is application-level: no write callback and mode `"r"`.
+- This is not a strict 15/15 PASS.
+- It does not establish complete FAT branch coverage or full equivalence between the
+  emulator and the hardware.
+
 ## 5. Working-tree library baseline
 **`F3D_ACTIVE_LIBRARY_BASELINE`** is the installation in `code/software/libs/build/`
 after the F3-D clean rebuild of `c3f0337`:
@@ -183,9 +249,10 @@ the historical and recovery baseline:
   `SHA256SUMS`) were not touched.
 
 ## 6. Remaining limitations
-- **No physical hardware run of the integrated library yet (F4):**
-  - KMOPR1.BIN remains the hardware-validated image;
-  - emulator results do not establish physical SD-card, timing or electrical behaviour.
+- **Physical hardware coverage is a targeted read-only regression (F4):**
+  - F4 was accepted with procedural deviations (§4);
+  - beyond the F4 cases, emulator results do not establish physical SD-card, timing or
+    electrical behaviour.
 - **Write paths are TARGET BUILD only:**
   - there is no target write-path runtime validation and no fault injection on the
     target (S1.4 is not authorised);
@@ -209,18 +276,7 @@ the historical and recovery baseline:
 - Kilo68k still has no Save, write, truncate, rename or delete, and Ctrl-Q discards the
   text. FIO-SAVE is future work.
 
-## 7. Next step: F4 (not authorised)
-A targeted read-only regression of the §3 image on the board, owner-performed. It reuses
-the O4 setup and the KOTEST fixtures:
-1. menu load line with size and CRC;
-2. editor start;
-3. a representative successful Open;
-4. `MAX.TXT`, 131 072 B, with its load time;
-5. a rejected Open with the text unchanged;
-6. recovery after a missing file, followed by a successful Open;
-7. a long-name file opened through its **actual 8.3 alias**. The alias must be read from
-   the physical card first; it is not assumed to be `ALONGF~1.TXT`;
-8. exit to the SD menu;
-9. an SD file inventory before and after.
-
-Writes on the target are not part of F4.
+## 7. Next step: S1.4 (not authorised)
+Target write-path runtime validation, with fault injection, on a disposable image or
+card. It comes before any Save design. W07, W08, W23 and W24 need firmware or hardware
+decisions.
