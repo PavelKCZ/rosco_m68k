@@ -15,6 +15,7 @@
 #define FAT_INIT_WRONG_FILESYS_TYPE         (-5)
 #define FAT_INIT_WRONG_PARTITION_TYPE       (-6)
 #define FAT_INIT_STRUCT_PACKING             (-7)
+#define FAT_INIT_BUSY                       (-8)    // FIO-S1.3-B: attach refused (open handles / unwritten FAT)
 
 #define FAT_DIR_ENTRIES_PER_SECTOR          (FAT_SECTOR_SIZE / FAT_DIR_ENTRY_SIZE)
 
@@ -125,9 +126,31 @@ uint32  fatfs_get_root_cluster(struct fatfs *fs);
 uint32  fatfs_get_file_entry(struct fatfs *fs, uint32 Cluster, char *nametofind, STRUCT_PACKED_VOLATILE struct fat_dir_entry *sfEntry);
 int     fatfs_sfn_exists(struct fatfs *fs, uint32 Cluster, char *shortname);
 int     fatfs_update_file_length(struct fatfs *fs, uint32 Cluster, char *shortname, uint32 fileLength);
+int     fatfs_update_file_entry(struct fatfs *fs, uint32 Cluster, char *shortname, uint32 startCluster, uint32 fileLength); // FIO-S1.3-C
 int     fatfs_mark_file_deleted(struct fatfs *fs, uint32 Cluster, char *shortname);
 void    fatfs_list_directory_start(struct fatfs *fs, struct fs_dir_list_status *dirls, uint32 StartCluster);
 int     fatfs_list_directory_next(struct fatfs *fs, struct fs_dir_list_status *dirls, struct fs_dir_ent *entry);
 int     fatfs_update_timestamps(STRUCT_PACKED_VOLATILE struct fat_dir_entry *directoryEntry, int create, int modify, int access);
+
+// FIO-S1.3-A: media I/O failure record. Every failed media read or write made
+// through the volume's callbacks is counted here (fat_filelib.c installs the
+// recording wrappers). Callers take a snapshot of the count before an
+// operation; a changed count means "I/O failure", which distinguishes it from a
+// valid end-of-chain, end-of-directory or not-found result. The record is kept
+// outside struct fatfs so that the structure layout is unchanged.
+void    fatfs_io_error_note(int code);
+uint32  fatfs_io_error_count(void);
+int     fatfs_io_error_last(void);
+// FIO-S1.3-D: cleanup (rollback) failure record; first failure since the reset
+void    fatfs_cleanup_failure_note(uint32 io_before);
+uint32  fatfs_cleanup_failure_count(void);
+int     fatfs_cleanup_failure_first(void);   // media error code, or 0 = logical failure
+void    fatfs_cleanup_failure_reset(void);
+
+// FIO-S1.3-B: highest valid cluster number of the volume last initialised by
+// fatfs_init (kept outside struct fatfs; falls back to the FAT capacity for a
+// structure that fatfs_init did not initialise).
+uint32  fatfs_max_cluster(struct fatfs *fs);
+void    fatfs_clear_cluster_limit(struct fatfs *fs);
 
 #endif

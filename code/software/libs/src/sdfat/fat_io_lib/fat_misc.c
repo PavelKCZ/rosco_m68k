@@ -113,7 +113,11 @@ char* fatfs_lfn_cache_get(struct lfn_cache *lfn)
 #if FATFS_INC_LFN_SUPPORT
 int fatfs_entry_lfn_text(STRUCT_PACKED_VOLATILE struct fat_dir_entry *entry)
 {
-    if ((entry->Attr & FILE_ATTR_LFN_TEXT) == FILE_ATTR_LFN_TEXT)
+    // FIO-S1.3-E (W05): a deleted (0xE5) or blank (0x00) slot is free space, not
+    // long-name text; otherwise deleted LFN entries would mask the SFN entry
+    // that follows them (a file left reachable only by its short name)
+    if ((entry->Attr & FILE_ATTR_LFN_TEXT) == FILE_ATTR_LFN_TEXT &&
+        entry->Name[0] != FILE_HEADER_DELETED && entry->Name[0] != FILE_HEADER_BLANK)
         return 1;
     else
         return 0;

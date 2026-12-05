@@ -52,6 +52,68 @@ static struct fat_list    _open_file_list;
 static struct fat_list    _free_file_list;
 
 //-----------------------------------------------------------------------------
+// FIO-S1.3-A: error state (see ERROR_CONTRACT.md)
+//-----------------------------------------------------------------------------
+static int                _fl_last_error = FL_OK;
+static fn_diskio_read     _user_read_media;
+static fn_diskio_write    _user_write_media;
+
+#define FL_SET_ERROR(code)  do { _fl_last_error = (code); } while (0)
+
+// FIO-S1.3-D: every public call that can fail starts with both error states
+// cleared: fl_last_error and fl_last_rollback_error (see ERROR_CONTRACT.md)
+#define FL_RESET_ERRORS()   do { _fl_last_error = FL_OK; fatfs_cleanup_failure_reset(); } while (0)
+
+// Error code for a failure detected after snapshot 'io': the media error if a
+// media access failed since the snapshot, otherwise the logical code.
+static int _fl_error_since(uint32 io, int logical)
+{
+    return (fatfs_io_error_count() != io) ? fatfs_io_error_last() : logical;
+}
+
+// Media callbacks installed by fl_attach_media: they record every failure.
+static int _fl_media_read(uint32 sector, uint8 *buffer, uint32 sector_count)
+{
+    if (_user_read_media(sector, buffer, sector_count))
+        return 1;
+    fatfs_io_error_note(FL_ERR_READ);
+    return 0;
+}
+
+static int _fl_media_write(uint32 sector, uint8 *buffer, uint32 sector_count)
+{
+    if (_user_write_media(sector, buffer, sector_count))
+        return 1;
+    fatfs_io_error_note(FL_ERR_WRITE);
+    return 0;
+}
+
+//-----------------------------------------------------------------------------
+// fl_last_error: error code of the most recent failed API call
+//-----------------------------------------------------------------------------
+int fl_last_error(void)
+{
+    return _fl_last_error;
+}
+
+//-----------------------------------------------------------------------------
+// FIO-S1.3-C/D: fl_last_rollback_error: FL_OK, or the error of the first
+// cleanup step (undoing a cluster allocation, in a file or a directory) that
+// failed since the start of the most recent public call that resets the
+// errors (FL_RESET_ERRORS). The primary error stays in fl_last_error.
+//-----------------------------------------------------------------------------
+int fl_last_rollback_error(void)
+{
+    int code;
+
+    if (!fatfs_cleanup_failure_count())
+        return FL_OK;
+
+    code = fatfs_cleanup_failure_first();
+    return code ? code : FL_ERR_CHAIN;
+}
+
+//-----------------------------------------------------------------------------
 // Macros
 //-----------------------------------------------------------------------------
 
@@ -65,6 +127,12 @@ static struct fat_list    _free_file_list;
 // Local Functions
 //-----------------------------------------------------------------------------
 static void                _fl_init();
+static int                 _flush_data(FL_FILE *file);
+static int                 _close_file(FL_FILE *file);
+static int                 _commit_file(FL_FILE *file, int *perr);
+#if FATFS_INC_WRITE_SUPPORT
+static int                 _truncate_to_zero(FL_FILE *file);
+#endif
 
 //-----------------------------------------------------------------------------
 // _allocate_file: Find a slot in the open files buffer for a new file
@@ -97,6 +165,32 @@ static int _check_file_open(FL_FILE* file)
         {
             // Compare path and name
             if ( (fatfs_compare_names(openFile->path,file->path)) && (fatfs_compare_names(openFile->filename,file->filename)) )
+                return 1;
+        }
+    }
+
+    return 0;
+}
+//-----------------------------------------------------------------------------
+// FIO-S1.3-E: _check_entry_open: 1 if another open handle refers to the same
+// directory entry (same parent directory, same 8.3 name). A file can be reached
+// by its long and by its short name, so the name comparison above is not enough.
+//-----------------------------------------------------------------------------
+static int _check_entry_open(FL_FILE* file)
+{
+    struct fat_node *node;
+
+    fat_list_for_each(&_open_file_list, node)
+    {
+        FL_FILE* openFile = fat_list_entry(node, FL_FILE, list_node);
+
+        if (openFile != file && openFile->parentcluster == file->parentcluster)
+        {
+            int i = 0;
+
+            while (i < FAT_SFN_SIZE_FULL && openFile->shortfilename[i] == file->shortfilename[i])
+                i++;
+            if (i == FAT_SFN_SIZE_FULL)
                 return 1;
         }
     }
@@ -140,20 +234,33 @@ static int _open_directory(char *path, uint32 *pathCluster)
     // Cycle through each level and get the start sector
     for (sublevel=0;sublevel<(levels+1);sublevel++)
     {
+        uint32 io;
+
         if (fatfs_get_substring(path, sublevel, currentfolder, sizeof(currentfolder)) == -1)
+        {
+            FL_SET_ERROR(FL_ERR_ARG);
             return 0;
+        }
 
         // Find clusteraddress for folder (currentfolder)
+        io = fatfs_io_error_count();
         if (fatfs_get_file_entry(&_fs, startcluster, currentfolder,&sfEntry))
         {
             // Check entry is folder
             if (fatfs_entry_is_dir(&sfEntry))
                 startcluster = ((FAT_HTONS((uint32)sfEntry.FstClusHI))<<16) + FAT_HTONS(sfEntry.FstClusLO);
             else
+            {
+                FL_SET_ERROR(FL_ERR_NOT_FOUND);
                 return 0;
+            }
         }
         else
+        {
+            // FIO-S1.3-A: a read failure is not "not found"
+            FL_SET_ERROR(_fl_error_since(io, FL_ERR_NOT_FOUND));
             return 0;
+        }
     }
 
     *pathCluster = startcluster;
@@ -170,11 +277,23 @@ static int _create_directory(char *path)
     char shortFilename[FAT_SFN_SIZE_FULL];
     int tailNum = 0;
     int i;
+    int err;
+    uint32 io;
+
+    // No write access?
+    if (!_fs.disk_io.write_media)
+    {
+        FL_SET_ERROR(FL_ERR_ACCESS);
+        return 0;
+    }
 
     // Allocate a new file handle
     file = _allocate_file();
     if (!file)
+    {
+        FL_SET_ERROR(FL_ERR_NO_HANDLE);
         return 0;
+    }
 
     // Clear filename
     memset(file->path, '\0', sizeof(file->path));
@@ -184,6 +303,7 @@ static int _create_directory(char *path)
     if (fatfs_split_path((char*)path, file->path, sizeof(file->path), file->filename, sizeof(file->filename)) == -1)
     {
         _free_file(file);
+        FL_SET_ERROR(FL_ERR_ARG);
         return 0;
     }
 
@@ -191,6 +311,7 @@ static int _create_directory(char *path)
     if (_check_file_open(file))
     {
         _free_file(file);
+        FL_SET_ERROR(FL_ERR_BUSY);
         return 0;
     }
 
@@ -199,7 +320,7 @@ static int _create_directory(char *path)
         file->parentcluster = fatfs_get_root_cluster(&_fs);
     else
     {
-        // Find parent directory start cluster
+        // Find parent directory start cluster (sets the error code)
         if (!_open_directory(file->path, &file->parentcluster))
         {
             _free_file(file);
@@ -208,18 +329,39 @@ static int _create_directory(char *path)
     }
 
     // Check if same filename exists in directory
+    io = fatfs_io_error_count();
     if (fatfs_get_file_entry(&_fs, file->parentcluster, file->filename,&sfEntry) == 1)
     {
         _free_file(file);
+        FL_SET_ERROR(FL_ERR_EXISTS);
+        return 0;
+    }
+    // FIO-S1.3-A: a failed lookup is not "does not exist"
+    if (fatfs_io_error_count() != io)
+    {
+        _free_file(file);
+        FL_SET_ERROR(fatfs_io_error_last());
+        return 0;
+    }
+
+    // FIO-S1.3-E (W20): a full FAT16 fixed root is detected before any cluster
+    // is allocated for the new directory
+    io = fatfs_io_error_count();
+    if (!fatfs_dir_entry_space(&_fs, file->parentcluster, (char*)file->filename))
+    {
+        _free_file(file);
+        FL_SET_ERROR(_fl_error_since(io, FL_ERR_DIR_FULL));
         return 0;
     }
 
     file->startcluster = 0;
 
     // Create the file space for the folder (at least one clusters worth!)
+    io = fatfs_io_error_count();
     if (!fatfs_allocate_free_space(&_fs, 1, &file->startcluster, 1))
     {
         _free_file(file);
+        FL_SET_ERROR(_fl_error_since(io, FL_ERR_NO_SPACE));
         return 0;
     }
 
@@ -227,10 +369,11 @@ static int _create_directory(char *path)
     memset(file->file_data_sector, 0x00, FAT_SECTOR_SIZE);
     for (i=0;i<_fs.sectors_per_cluster;i++)
     {
+        io = fatfs_io_error_count();
         if (!fatfs_write_sector(&_fs, file->startcluster, i, file->file_data_sector))
         {
-            _free_file(file);
-            return 0;
+            err = _fl_error_since(io, FL_ERR_WRITE);
+            goto fail_free_chain;
         }
     }
 
@@ -251,8 +394,17 @@ static int _create_directory(char *path)
             memcpy(file->shortfilename, shortFilename, FAT_SFN_SIZE_FULL);
 
         // Check if entry exists already or not
+        io = fatfs_io_error_count();
         if (fatfs_sfn_exists(&_fs, file->parentcluster, (char*)file->shortfilename) == 0)
+        {
+            // FIO-S1.3-A: a failed scan is not "free name"
+            if (fatfs_io_error_count() != io)
+            {
+                err = fatfs_io_error_last();
+                goto fail_free_chain;
+            }
             break;
+        }
 
         tailNum++;
     }
@@ -261,45 +413,60 @@ static int _create_directory(char *path)
     // We reached the max number of duplicate short file names (unlikely!)
     if (tailNum == 9999)
     {
-        // Delete allocated space
-        fatfs_free_cluster_chain(&_fs, file->startcluster);
-
-        _free_file(file);
-        return 0;
+        err = FL_ERR_EXISTS;
+        goto fail_free_chain;
     }
 #else
     // Create a standard short filename (without tail)
     if (!fatfs_lfn_create_sfn(shortFilename, file->filename))
     {
-        // Delete allocated space
-        fatfs_free_cluster_chain(&_fs, file->startcluster);
-
-        _free_file(file);
-        return 0;
+        err = FL_ERR_ARG;
+        goto fail_free_chain;
     }
 
     // Copy to SFN space
     memcpy(file->shortfilename, shortFilename, FAT_SFN_SIZE_FULL);
 
     // Check if entry exists already
+    io = fatfs_io_error_count();
     if (fatfs_sfn_exists(&_fs, file->parentcluster, (char*)file->shortfilename))
     {
-        // Delete allocated space
-        fatfs_free_cluster_chain(&_fs, file->startcluster);
-
-        _free_file(file);
-        return 0;
+        err = FL_ERR_EXISTS;
+        goto fail_free_chain;
+    }
+    if (fatfs_io_error_count() != io)
+    {
+        err = fatfs_io_error_last();
+        goto fail_free_chain;
     }
 #endif
 
+    // FIO-S1.3-C (W18): the directory cluster must be in the FAT on the medium
+    // before an entry references it
+    io = fatfs_io_error_count();
+    if (!fatfs_fat_purge(&_fs))
+    {
+        err = _fl_error_since(io, FL_ERR_WRITE);
+        goto fail_free_chain;
+    }
+
     // Add file to disk
+    io = fatfs_io_error_count();
     if (!fatfs_add_file_entry(&_fs, file->parentcluster, (char*)file->filename, (char*)file->shortfilename, file->startcluster, 0, 1))
     {
-        // Delete allocated space
-        fatfs_free_cluster_chain(&_fs, file->startcluster);
+        err = _fl_error_since(io, FL_ERR_DIR_FULL);
 
-        _free_file(file);
-        return 0;
+        // FIO-S1.3-D: after a media failure the entry may still have reached
+        // the medium (uncertain write completion). The directory cluster is
+        // already allocated on the medium; keep it rather than free a cluster
+        // that a persisted entry may reference (a lost cluster at worst).
+        if (fatfs_io_error_count() != io)
+        {
+            _free_file(file);
+            FL_SET_ERROR(err);
+            return 0;
+        }
+        goto fail_free_chain;
     }
 
     // General
@@ -313,10 +480,26 @@ static int _create_directory(char *path)
     file->last_fat_lookup.ClusterIdx = 0xFFFFFFFF;
     file->last_fat_lookup.CurrentCluster = 0xFFFFFFFF;
 
-    fatfs_fat_purge(&_fs);
+    io = fatfs_io_error_count();
+    if (!fatfs_fat_purge(&_fs))
+    {
+        _free_file(file);
+        FL_SET_ERROR(_fl_error_since(io, FL_ERR_WRITE));
+        return 0;
+    }
 
     _free_file(file);
     return 1;
+
+fail_free_chain:
+    // Release the allocated cluster in the cached FAT; keep the original error
+    // (FIO-S1.3-D: a failed release is reported via fl_last_rollback_error)
+    io = fatfs_io_error_count();
+    if (!fatfs_free_cluster_chain(&_fs, file->startcluster))
+        fatfs_cleanup_failure_note(io);
+    _free_file(file);
+    FL_SET_ERROR(err);
+    return 0;
 }
 #endif
 //-----------------------------------------------------------------------------
@@ -326,11 +509,15 @@ static FL_FILE* _open_file(const char *path)
 {
     FL_FILE* file;
     struct fat_dir_entry sfEntry;
+    uint32 io;
 
     // Allocate a new file handle
     file = _allocate_file();
     if (!file)
+    {
+        FL_SET_ERROR(FL_ERR_NO_HANDLE);
         return NULL;
+    }
 
     // Clear filename
     memset(file->path, '\0', sizeof(file->path));
@@ -340,6 +527,7 @@ static FL_FILE* _open_file(const char *path)
     if (fatfs_split_path((char*)path, file->path, sizeof(file->path), file->filename, sizeof(file->filename)) == -1)
     {
         _free_file(file);
+        FL_SET_ERROR(FL_ERR_ARG);
         return NULL;
     }
 
@@ -347,6 +535,7 @@ static FL_FILE* _open_file(const char *path)
     if (_check_file_open(file))
     {
         _free_file(file);
+        FL_SET_ERROR(FL_ERR_BUSY);
         return NULL;
     }
 
@@ -355,7 +544,7 @@ static FL_FILE* _open_file(const char *path)
         file->parentcluster = fatfs_get_root_cluster(&_fs);
     else
     {
-        // Find parent directory start cluster
+        // Find parent directory start cluster (sets the error code)
         if (!_open_directory(file->path, &file->parentcluster))
         {
             _free_file(file);
@@ -364,12 +553,23 @@ static FL_FILE* _open_file(const char *path)
     }
 
     // Using dir cluster address search for filename
+    io = fatfs_io_error_count();
     if (fatfs_get_file_entry(&_fs, file->parentcluster, file->filename,&sfEntry))
+    {
         // Make sure entry is file not dir!
         if (fatfs_entry_is_file(&sfEntry))
         {
             // Initialise file details
             memcpy(file->shortfilename, sfEntry.Name, FAT_SFN_SIZE_FULL);
+
+            // FIO-S1.3-E: the same entry may already be open under its other name
+            if (_check_entry_open(file))
+            {
+                _free_file(file);
+                FL_SET_ERROR(FL_ERR_BUSY);
+                return NULL;
+            }
+
             file->filelength = FAT_HTONL(sfEntry.FileSize);
             file->bytenum = 0;
             file->startcluster = ((FAT_HTONS((uint32)sfEntry.FstClusHI))<<16) + FAT_HTONS(sfEntry.FstClusLO);
@@ -387,6 +587,11 @@ static FL_FILE* _open_file(const char *path)
 
             return file;
         }
+        FL_SET_ERROR(FL_ERR_NOT_FILE);
+    }
+    else
+        // FIO-S1.3-A: a read failure is not "not found"
+        FL_SET_ERROR(_fl_error_since(io, FL_ERR_NOT_FOUND));
 
     _free_file(file);
     return NULL;
@@ -401,15 +606,23 @@ static FL_FILE* _create_file(const char *filename)
     struct fat_dir_entry sfEntry;
     char shortFilename[FAT_SFN_SIZE_FULL];
     int tailNum = 0;
+    int err;
+    uint32 io;
 
     // No write access?
     if (!_fs.disk_io.write_media)
+    {
+        FL_SET_ERROR(FL_ERR_ACCESS);
         return NULL;
+    }
 
     // Allocate a new file handle
     file = _allocate_file();
     if (!file)
+    {
+        FL_SET_ERROR(FL_ERR_NO_HANDLE);
         return NULL;
+    }
 
     // Clear filename
     memset(file->path, '\0', sizeof(file->path));
@@ -419,6 +632,7 @@ static FL_FILE* _create_file(const char *filename)
     if (fatfs_split_path((char*)filename, file->path, sizeof(file->path), file->filename, sizeof(file->filename)) == -1)
     {
         _free_file(file);
+        FL_SET_ERROR(FL_ERR_ARG);
         return NULL;
     }
 
@@ -426,6 +640,7 @@ static FL_FILE* _create_file(const char *filename)
     if (_check_file_open(file))
     {
         _free_file(file);
+        FL_SET_ERROR(FL_ERR_BUSY);
         return NULL;
     }
 
@@ -434,7 +649,7 @@ static FL_FILE* _create_file(const char *filename)
         file->parentcluster = fatfs_get_root_cluster(&_fs);
     else
     {
-        // Find parent directory start cluster
+        // Find parent directory start cluster (sets the error code)
         if (!_open_directory(file->path, &file->parentcluster))
         {
             _free_file(file);
@@ -443,20 +658,26 @@ static FL_FILE* _create_file(const char *filename)
     }
 
     // Check if same filename exists in directory
+    io = fatfs_io_error_count();
     if (fatfs_get_file_entry(&_fs, file->parentcluster, file->filename,&sfEntry) == 1)
     {
         _free_file(file);
+        FL_SET_ERROR(FL_ERR_EXISTS);
         return NULL;
     }
-
-    file->startcluster = 0;
-
-    // Create the file space for the file (at least one clusters worth!)
-    if (!fatfs_allocate_free_space(&_fs, 1, &file->startcluster, 1))
+    // FIO-S1.3-A: a failed lookup must not lead to creating a duplicate entry
+    if (fatfs_io_error_count() != io)
     {
         _free_file(file);
+        FL_SET_ERROR(fatfs_io_error_last());
         return NULL;
     }
+
+    // FIO-S1.3-C (W18): a new file is created empty, with start cluster 0 and
+    // size 0 (a valid FAT entry). Its first cluster is allocated by the first
+    // write and published by fl_fclose after the FAT chain is on the medium,
+    // so a directory entry never references a cluster the FAT does not hold.
+    file->startcluster = 0;
 
 #if FATFS_INC_LFN_SUPPORT
     // Generate a short filename & tail
@@ -474,8 +695,17 @@ static FL_FILE* _create_file(const char *filename)
             memcpy(file->shortfilename, shortFilename, FAT_SFN_SIZE_FULL);
 
         // Check if entry exists already or not
+        io = fatfs_io_error_count();
         if (fatfs_sfn_exists(&_fs, file->parentcluster, (char*)file->shortfilename) == 0)
+        {
+            // FIO-S1.3-A: a failed scan is not "free name"
+            if (fatfs_io_error_count() != io)
+            {
+                err = fatfs_io_error_last();
+                goto fail_free_chain;
+            }
             break;
+        }
 
         tailNum++;
     }
@@ -484,45 +714,40 @@ static FL_FILE* _create_file(const char *filename)
     // We reached the max number of duplicate short file names (unlikely!)
     if (tailNum == 9999)
     {
-        // Delete allocated space
-        fatfs_free_cluster_chain(&_fs, file->startcluster);
-
-        _free_file(file);
-        return NULL;
+        err = FL_ERR_EXISTS;
+        goto fail_free_chain;
     }
 #else
     // Create a standard short filename (without tail)
     if (!fatfs_lfn_create_sfn(shortFilename, file->filename))
     {
-        // Delete allocated space
-        fatfs_free_cluster_chain(&_fs, file->startcluster);
-
-        _free_file(file);
-        return NULL;
+        err = FL_ERR_ARG;
+        goto fail_free_chain;
     }
 
     // Copy to SFN space
     memcpy(file->shortfilename, shortFilename, FAT_SFN_SIZE_FULL);
 
     // Check if entry exists already
+    io = fatfs_io_error_count();
     if (fatfs_sfn_exists(&_fs, file->parentcluster, (char*)file->shortfilename))
     {
-        // Delete allocated space
-        fatfs_free_cluster_chain(&_fs, file->startcluster);
-
-        _free_file(file);
-        return NULL;
+        err = FL_ERR_EXISTS;
+        goto fail_free_chain;
+    }
+    if (fatfs_io_error_count() != io)
+    {
+        err = fatfs_io_error_last();
+        goto fail_free_chain;
     }
 #endif
 
     // Add file to disk
+    io = fatfs_io_error_count();
     if (!fatfs_add_file_entry(&_fs, file->parentcluster, (char*)file->filename, (char*)file->shortfilename, file->startcluster, 0, 0))
     {
-        // Delete allocated space
-        fatfs_free_cluster_chain(&_fs, file->startcluster);
-
-        _free_file(file);
-        return NULL;
+        err = _fl_error_since(io, FL_ERR_DIR_FULL);
+        goto fail_free_chain;
     }
 
     // General
@@ -538,21 +763,41 @@ static FL_FILE* _create_file(const char *filename)
 
     fatfs_cache_init(&_fs, file);
 
-    fatfs_fat_purge(&_fs);
+    // FIO-S1.3-A: the new start cluster must reach the FAT; otherwise fail
+    io = fatfs_io_error_count();
+    if (!fatfs_fat_purge(&_fs))
+    {
+        _free_file(file);
+        FL_SET_ERROR(_fl_error_since(io, FL_ERR_WRITE));
+        return NULL;
+    }
 
     return file;
+
+fail_free_chain:
+    // Release the allocated cluster in the cached FAT; keep the original error
+    // (FIO-S1.3-D: a failed release is reported via fl_last_rollback_error)
+    io = fatfs_io_error_count();
+    if (!fatfs_free_cluster_chain(&_fs, file->startcluster))
+        fatfs_cleanup_failure_note(io);
+    _free_file(file);
+    FL_SET_ERROR(err);
+    return NULL;
 }
 #endif
 //-----------------------------------------------------------------------------
 // _read_sectors: Read sector(s) from disk to file
 //-----------------------------------------------------------------------------
-static uint32 _read_sectors(FL_FILE* file, uint32 offset, uint8 *buffer, uint32 count)
+// FIO-S1.3-A: returns the number of sectors read (> 0), 0 at the end of the
+// cluster chain, or -1 on a media read failure (FAT or data).
+static int _read_sectors(FL_FILE* file, uint32 offset, uint8 *buffer, uint32 count)
 {
     uint32 Sector = 0;
     uint32 ClusterIdx = 0;
     uint32 Cluster = 0;
     uint32 i;
     uint32 lba;
+    uint32 io = fatfs_io_error_count();
 
     // Find cluster index within file & sector with cluster
     ClusterIdx = offset / _fs.sectors_per_cluster;
@@ -561,6 +806,10 @@ static uint32 _read_sectors(FL_FILE* file, uint32 offset, uint8 *buffer, uint32 
     // Limit number of sectors read to the number remaining in this cluster
     if ((Sector + count) > _fs.sectors_per_cluster)
         count = _fs.sectors_per_cluster - Sector;
+
+    // FIO-S1.3-C: a file without a cluster (empty) has no chain at all
+    if (file->startcluster == 0)
+        return 0;
 
     // Quick lookup for next link in the chain
     if (ClusterIdx == file->last_fat_lookup.ClusterIdx)
@@ -593,11 +842,22 @@ static uint32 _read_sectors(FL_FILE* file, uint32 offset, uint8 *buffer, uint32 
                 // Scan file linked list to find next entry
                 nextCluster = fatfs_find_next_cluster(&_fs, Cluster);
 
-                // Push entry into cache
-                fatfs_cache_set_next_cluster(&_fs, file, i, nextCluster);
+                // FIO-S1.3-A: a FAT read failure is not the end of the chain
+                if (fatfs_io_error_count() != io)
+                    return -1;
+
+                // FIO-S1.3-C (W15): cache real links only, never an
+                // end-of-chain mark (it becomes stale when the chain grows)
+                if (nextCluster != FAT32_LAST_CLUSTER)
+                    fatfs_cache_set_next_cluster(&_fs, file, i, nextCluster);
             }
 
             Cluster = nextCluster;
+
+            // FIO-S1.3-A: stop at the end of the chain (do not look up the
+            // "next" cluster of the end-of-chain marker)
+            if (Cluster == FAT32_LAST_CLUSTER)
+                break;
         }
 
         // Record current cluster lookup details (if valid)
@@ -617,9 +877,9 @@ static uint32 _read_sectors(FL_FILE* file, uint32 offset, uint8 *buffer, uint32 
 
     // Read sector of file
     if (fatfs_sector_read(&_fs, lba, buffer, count))
-        return count;
+        return (int)count;
     else
-        return 0;
+        return -1;
 }
 
 //-----------------------------------------------------------------------------
@@ -660,13 +920,41 @@ int fl_attach_media(fn_diskio_read rd, fn_diskio_write wr)
     // If first call to library, initialise
     CHECK_FL_INIT();
 
-    _fs.disk_io.read_media = rd;
-    _fs.disk_io.write_media = wr;
+    FL_RESET_ERRORS();
+
+    // FIO-S1.3-B: never re-initialise the volume state under live handles: they
+    // would continue on a reset cache, possibly on a different medium. The
+    // current volume stays attached and the handles stay usable.
+    if (fat_list_first(&_open_file_list))
+    {
+        FL_SET_ERROR(FL_ERR_BUSY);
+        return FAT_INIT_BUSY;
+    }
+
+    // FIO-S1.3-B: unwritten FAT changes belong to the current volume; they are
+    // neither written to a new medium nor dropped silently. fl_shutdown()
+    // writes them back (or explicitly abandons them) first.
+    if (_filelib_valid && fatfs_fat_dirty(&_fs))
+    {
+        FL_SET_ERROR(FL_ERR_BUSY);
+        return FAT_INIT_BUSY;
+    }
+
+    // FIO-S1.3-A: media access goes through wrappers that record failures.
+    // A NULL write callback still means a read-only mount.
+    _user_read_media = rd;
+    _user_write_media = wr;
+    _fs.disk_io.read_media = rd ? _fl_media_read : NULL;
+    _fs.disk_io.write_media = wr ? _fl_media_write : NULL;
 
     // Initialise FAT parameters
     if ((res = fatfs_init(&_fs)) != FAT_INIT_OK)
     {
         FAT_PRINTF(("FAT_FS: Error could not load FAT details (%d)!\r\n", res));
+        FL_SET_ERROR(FL_ERR_MOUNT);
+
+        // FIO-S1.3-B: the volume state was reset; no volume is attached now
+        _filelib_valid = 0;
         return res;
     }
 
@@ -676,13 +964,26 @@ int fl_attach_media(fn_diskio_read rd, fn_diskio_write wr)
 //-----------------------------------------------------------------------------
 // fl_shutdown: Call before shutting down system
 //-----------------------------------------------------------------------------
+// FIO-S1.3-B: writes back the FAT cache. If that fails and no file is open,
+// the unwritten FAT changes are abandoned (reported as FL_ERR_WRITE) so that a
+// volume can be attached again; with open files they are kept for a retry.
 void fl_shutdown(void)
 {
+    uint32 io;
+
     // If first call to library, initialise
     CHECK_FL_INIT();
 
+    FL_RESET_ERRORS();
+
     FL_LOCK(&_fs);
-    fatfs_fat_purge(&_fs);
+    io = fatfs_io_error_count();
+    if (!fatfs_fat_purge(&_fs))
+    {
+        FL_SET_ERROR(_fl_error_since(io, FL_ERR_WRITE));
+        if (!fat_list_first(&_open_file_list))
+            fatfs_fat_discard(&_fs);
+    }
     FL_UNLOCK(&_fs);
 }
 //-----------------------------------------------------------------------------
@@ -697,11 +998,19 @@ void* fl_fopen(const char *path, const char *mode)
     // If first call to library, initialise
     CHECK_FL_INIT();
 
+    FL_RESET_ERRORS();
+
     if (!_filelib_valid)
+    {
+        FL_SET_ERROR(FL_ERR_NOT_MOUNTED);
         return NULL;
+    }
 
     if (!path || !mode)
+    {
+        FL_SET_ERROR(FL_ERR_ARG);
         return NULL;
+    }
 
     // Supported Modes:
     // "r" Open a file for reading.
@@ -780,22 +1089,53 @@ void* fl_fopen(const char *path, const char *mode)
 
     // Read
     if (flags & FILE_READ)
+    {
         file = _open_file(path);
 
-    // Create New
-#if FATFS_INC_WRITE_SUPPORT
-    if (!file && (flags & FILE_CREATE))
-        file = _create_file(path);
-#endif
+        // FIO-S1.3-A: only a genuine "not found" may lead to creation
+        if (!file && _fl_last_error != FL_ERR_NOT_FOUND)
+            goto done;
+    }
 
-    // Write Existing (and not open due to read or create)
-    if (!(flags & FILE_READ))
-        if ((flags & FILE_CREATE) && !file)
+#if FATFS_INC_WRITE_SUPPORT
+    // Create New
+    if (!file && (flags & FILE_CREATE))
+    {
+        file = _create_file(path);
+
+        // Write Existing (and not open due to read or create).
+        // FIO-S1.3-A: only when creation failed because the file exists;
+        // never after a failed creation attempt.
+        if (!file && !(flags & FILE_READ) && _fl_last_error == FL_ERR_EXISTS)
             if (flags & (FILE_WRITE | FILE_APPEND))
                 file = _open_file(path);
+    }
 
+    // FIO-S1.3-E (W01): "w" / "w+" truncate an existing file to zero length.
+    // The request and the handle are already validated (exists, not open, not
+    // a directory, writable volume); a newly created file is already empty.
+    if (file && (flags & FILE_ERASE) && (flags & FILE_WRITE))
+    {
+        if (!_truncate_to_zero(file))
+        {
+            int err = _fl_last_error;
+
+            _free_file(file);
+            file = NULL;
+            FL_SET_ERROR(err);
+        }
+    }
+#endif
+
+done:
     if (file)
+    {
         file->flags = flags;
+        FL_SET_ERROR(FL_OK);
+    }
+    else if (_fl_last_error == FL_OK || _fl_last_error == FL_ERR_EXISTS)
+        // nothing applicable was attempted (e.g. write mode on a read-only mount)
+        FL_SET_ERROR(FL_ERR_ACCESS);
 
     FL_UNLOCK(&_fs);
     return file;
@@ -804,15 +1144,168 @@ void* fl_fopen(const char *path, const char *mode)
 // _write_sectors: Write sector(s) to disk
 //-----------------------------------------------------------------------------
 #if FATFS_INC_WRITE_SUPPORT
+//-----------------------------------------------------------------------------
+// FIO-S1.3-E (W01): _truncate_to_zero: immediate truncation of an existing file
+// opened with "w" / "w+" (see OPEN_TRUNCATION_CONTRACT.md). Order:
+//   1. keep the original chain identity;
+//   2. publish the entry with start cluster 0 and size 0 (one sector write);
+//   3. only then release the original chain in the cached FAT;
+//   4. write the FAT back (all maintained copies).
+// Returns 1 with the handle describing an empty file, or 0 with the error set.
+// If step 2 reports a failure the chain is not released, even though the write
+// may have reached the medium (at worst the chain becomes lost clusters). A
+// failure in steps 3-4 happens after the destructive publication: the file is
+// empty on the medium, the original content is gone, and the failure is
+// reported as both the primary and the rollback (cleanup) error.
+//-----------------------------------------------------------------------------
+static int _truncate_to_zero(FL_FILE *file)
+{
+    uint32 old = file->startcluster;
+    uint32 io;
+
+    // Nothing to change (empty file without a cluster)
+    if (old == 0 && file->filelength == 0)
+        return 1;
+
+    // 2. Publish the empty entry; the original chain is untouched
+    io = fatfs_io_error_count();
+    if (!fatfs_update_file_entry(&_fs, file->parentcluster, (char*)file->shortfilename, 0, 0))
+    {
+        FL_SET_ERROR(_fl_error_since(io, FL_ERR_NOT_FOUND));
+        return 0;
+    }
+
+    // The handle now describes the empty file
+    file->startcluster = 0;
+    file->filelength = 0;
+    file->bytenum = 0;
+    file->file_data_address = 0xFFFFFFFF;
+    file->file_data_dirty = 0;
+    file->filelength_changed = 0;
+    file->last_fat_lookup.ClusterIdx = 0xFFFFFFFF;
+    file->last_fat_lookup.CurrentCluster = 0xFFFFFFFF;
+    fatfs_cache_init(&_fs, file);
+
+    if (old == 0)
+        return 1;
+
+    // 3. Release the original chain (cached FAT)
+    io = fatfs_io_error_count();
+    if (!fatfs_free_cluster_chain(&_fs, old))
+    {
+        fatfs_cleanup_failure_note(io);
+        FL_SET_ERROR(_fl_error_since(io, FL_ERR_CHAIN));
+        return 0;
+    }
+
+    // 4. Write the FAT back
+    io = fatfs_io_error_count();
+    if (!fatfs_fat_purge(&_fs))
+    {
+        fatfs_cleanup_failure_note(io);
+        FL_SET_ERROR(_fl_error_since(io, FL_ERR_WRITE));
+        return 0;
+    }
+
+    return 1;
+}
+//-----------------------------------------------------------------------------
+// FIO-S1.3-C: chain extension by exactly one cluster, and its undo
+//-----------------------------------------------------------------------------
+// Logical reason of the last _write_sectors failure when no media error was
+// recorded (no free cluster, or a chain shorter than the file position).
+static int _fl_write_logical = FL_ERR_NO_SPACE;
+
+// Primary error of the last _write_sectors failure, fixed before any cleanup
+// I/O, so that a failed rollback cannot replace it (FL_OK = not yet fixed; the
+// caller then derives the error from the media error counter as usual).
+static int _fl_write_primary = FL_OK;
+
+static int _fl_write_error(uint32 io)
+{
+    return (_fl_write_primary != FL_OK) ? _fl_write_primary : _fl_error_since(io, _fl_write_logical);
+}
+
+// Append one free cluster to the chain ending at 'tail' (FAT32_LAST_CLUSTER =
+// the file has no cluster yet). Order in the cached FAT: the new cluster is
+// first marked end-of-chain, then linked, so the chain never points to a free
+// entry; if the two entries are in different FAT sectors, the FAT is written
+// back between the two steps (fatfs_fat_persist_before_link). Otherwise
+// nothing is written to the medium here except by an implicit FAT window
+// eviction. Returns 1 with the new cluster; returns 0 with nothing
+// linked. If the end-of-chain mark of a cluster that could not be linked
+// cannot be undone, that cluster stays unreferenced (lost) and the failure is
+// reported through fl_last_rollback_error().
+static int _extend_chain(uint32 tail, uint32 *new_cluster)
+{
+    uint32 c;
+    uint32 io = fatfs_io_error_count();
+
+    if (!fatfs_find_blank_cluster(&_fs, _fs.next_free_cluster, &c))
+        return 0;
+
+    if (!fatfs_fat_set_cluster(&_fs, c, FAT32_LAST_CLUSTER))
+        return 0;
+
+    // The mark must reach the medium before a link in another FAT sector
+    if (tail != FAT32_LAST_CLUSTER &&
+        (!fatfs_fat_persist_before_link(&_fs, tail, c) || !fatfs_fat_set_cluster(&_fs, tail, c)))
+    {
+        _fl_write_primary = _fl_error_since(io, FL_ERR_CHAIN);
+        io = fatfs_io_error_count();
+        if (!fatfs_fat_set_cluster(&_fs, c, 0x00000000))
+            fatfs_cleanup_failure_note(io);
+        return 0;
+    }
+
+    // Allocation hint (memory only; FSInfo is not rewritten per cluster)
+    _fs.next_free_cluster = c;
+
+    *new_cluster = c;
+    return 1;
+}
+
+// Undo an extension made by the current _write_sectors call after its data
+// write failed. No FAT operation happened between _extend_chain and this
+// call, so the new link can only exist in the cache, never on the medium. The
+// old end of chain is restored before the cluster is released; if a step fails
+// the result is still safe (a chain longer than the file, or an unreferenced
+// cluster) and the failure is reported through fl_last_rollback_error().
+static void _undo_extension(FL_FILE *file, uint32 tail, uint32 c)
+{
+    uint32 io = fatfs_io_error_count();
+
+    // The handle must not keep a reference to the released cluster (W15)
+    file->last_fat_lookup.ClusterIdx = 0xFFFFFFFF;
+    file->last_fat_lookup.CurrentCluster = 0xFFFFFFFF;
+
+    if (tail == FAT32_LAST_CLUSTER)
+        // c was the first cluster of an empty file: the file is empty again
+        file->startcluster = 0;
+    else if (!fatfs_fat_set_cluster(&_fs, tail, FAT32_LAST_CLUSTER))
+    {
+        fatfs_cleanup_failure_note(io);
+        return;
+    }
+
+    io = fatfs_io_error_count();
+    if (!fatfs_fat_set_cluster(&_fs, c, 0x00000000))
+        fatfs_cleanup_failure_note(io);
+}
+
 static uint32 _write_sectors(FL_FILE* file, uint32 offset, uint8 *buf, uint32 count)
 {
     uint32 SectorNumber = 0;
     uint32 ClusterIdx = 0;
     uint32 Cluster = 0;
     uint32 LastCluster = FAT32_LAST_CLUSTER;
+    uint32 NewCluster = 0;
     uint32 i;
     uint32 lba;
-    uint32 TotalWriteCount = count;
+    uint32 io = fatfs_io_error_count();
+
+    _fl_write_logical = FL_ERR_NO_SPACE;
+    _fl_write_primary = FL_OK;
 
     // Find values for Cluster index & sector within cluster
     ClusterIdx = offset / _fs.sectors_per_cluster;
@@ -822,8 +1315,27 @@ static uint32 _write_sectors(FL_FILE* file, uint32 offset, uint8 *buf, uint32 co
     if ((SectorNumber + count) > _fs.sectors_per_cluster)
         count = _fs.sectors_per_cluster - SectorNumber;
 
+    // FIO-S1.3-C: an empty file has no cluster yet (W18); allocate the first one
+    if (file->startcluster == 0)
+    {
+        if (ClusterIdx != 0)
+        {
+            _fl_write_logical = FL_ERR_CHAIN;
+            return 0;
+        }
+
+        if (!_extend_chain(FAT32_LAST_CLUSTER, &NewCluster))
+            return 0;
+
+        file->startcluster = NewCluster;
+        Cluster = NewCluster;
+
+        // Record current cluster lookup details
+        file->last_fat_lookup.CurrentCluster = Cluster;
+        file->last_fat_lookup.ClusterIdx = 0;
+    }
     // Quick lookup for next link in the chain
-    if (ClusterIdx == file->last_fat_lookup.ClusterIdx)
+    else if (ClusterIdx == file->last_fat_lookup.ClusterIdx)
         Cluster = file->last_fat_lookup.CurrentCluster;
     // Else walk the chain
     else
@@ -853,8 +1365,15 @@ static uint32 _write_sectors(FL_FILE* file, uint32 offset, uint8 *buf, uint32 co
                 // Scan file linked list to find next entry
                 nextCluster = fatfs_find_next_cluster(&_fs, Cluster);
 
-                // Push entry into cache
-                fatfs_cache_set_next_cluster(&_fs, file, i, nextCluster);
+                // FIO-S1.3-A: a FAT read failure is not the end of the chain;
+                // never allocate (and relink the chain) because of it
+                if (fatfs_io_error_count() != io)
+                    return 0;
+
+                // FIO-S1.3-C (W15): cache real links only; an end-of-chain
+                // mark becomes stale as soon as the chain is extended
+                if (nextCluster != FAT32_LAST_CLUSTER)
+                    fatfs_cache_set_next_cluster(&_fs, file, i, nextCluster);
             }
 
             LastCluster = Cluster;
@@ -868,11 +1387,18 @@ static uint32 _write_sectors(FL_FILE* file, uint32 offset, uint8 *buf, uint32 co
         // If we have reached the end of the chain, allocate more!
         if (Cluster == FAT32_LAST_CLUSTER)
         {
-            // Add some more cluster(s) to the last good cluster chain
-            if (!fatfs_add_free_space(&_fs, &LastCluster,  (TotalWriteCount + _fs.sectors_per_cluster -1) / _fs.sectors_per_cluster))
+            // FIO-S1.3-C (W17): extend by exactly the one missing cluster.
+            // The loop stopped at index i; the missing cluster is i + 1.
+            if (i + 1 != ClusterIdx)
+            {
+                _fl_write_logical = FL_ERR_CHAIN;
+                return 0;
+            }
+
+            if (!_extend_chain(LastCluster, &NewCluster))
                 return 0;
 
-            Cluster = LastCluster;
+            Cluster = NewCluster;
         }
 
         // Record current cluster lookup details
@@ -885,79 +1411,173 @@ static uint32 _write_sectors(FL_FILE* file, uint32 offset, uint8 *buf, uint32 co
 
     if (fatfs_sector_write(&_fs, lba, buf, count))
         return count;
-    else
-        return 0;
+
+    // FIO-S1.3-C (W17): the data did not reach the medium; undo the extension
+    // made by this call (the cluster holds no file data)
+    if (NewCluster)
+    {
+        _fl_write_primary = _fl_error_since(io, FL_ERR_WRITE);
+        _undo_extension(file, LastCluster, NewCluster);
+    }
+
+    return 0;
 }
 #endif
 //-----------------------------------------------------------------------------
 // fl_fflush: Flush un-written data to the file
 //-----------------------------------------------------------------------------
-int fl_fflush(void *f)
+// FIO-S1.3-A: write back the handle's dirty sector. Returns 0 on success, -1 on
+// failure; on failure the data stays dirty in the handle so the caller may
+// retry (fl_fflush) or give up (fl_fclose reports the loss).
+static int _flush_data(FL_FILE *file)
 {
 #if FATFS_INC_WRITE_SUPPORT
-    FL_FILE *file = (FL_FILE *)f;
-
-    // If first call to library, initialise
-    CHECK_FL_INIT();
-
-    if (file)
+    if (file->file_data_dirty)
     {
-        FL_LOCK(&_fs);
+        uint32 io = fatfs_io_error_count();
 
-        // If some write data still in buffer
-        if (file->file_data_dirty)
+        if (_write_sectors(file, file->file_data_address, file->file_data_sector, 1))
+            file->file_data_dirty = 0;
+        else
         {
-            // Write back current sector before loading next
-            if (_write_sectors(file, file->file_data_address, file->file_data_sector, 1))
-                file->file_data_dirty = 0;
+            FL_SET_ERROR(_fl_write_error(io));
+            return -1;
         }
-
-        FL_UNLOCK(&_fs);
     }
 #endif
     return 0;
 }
-//-----------------------------------------------------------------------------
-// fl_fclose: Close an open file
-//-----------------------------------------------------------------------------
-void fl_fclose(void *f)
+
+int fl_fflush(void *f)
 {
     FL_FILE *file = (FL_FILE *)f;
+    int res = 0;
 
     // If first call to library, initialise
     CHECK_FL_INIT();
 
+    FL_RESET_ERRORS();
+
     if (file)
     {
+        int err = FL_OK;
+
         FL_LOCK(&_fs);
 
-        // Flush un-written data to file
-        fl_fflush(f);
-
-        // File size changed?
-        if (file->filelength_changed)
-        {
-#if FATFS_INC_WRITE_SUPPORT
-            // Update filesize in directory
-            fatfs_update_file_length(&_fs, file->parentcluster, (char*)file->shortfilename, file->filelength);
-#endif
-            file->filelength_changed = 0;
-        }
-
-        file->bytenum = 0;
-        file->filelength = 0;
-        file->startcluster = 0;
-        file->file_data_address = 0xFFFFFFFF;
-        file->file_data_dirty = 0;
-        file->filelength_changed = 0;
-
-        // Free file handle
-        _free_file(file);
-
-        fatfs_fat_purge(&_fs);
+        // FIO-S1.3-C: commit data, FAT and directory entry (checked). On failure
+        // the handle keeps its unwritten data and unpublished size: retry later
+        // or close (which reports the loss).
+        res = _commit_file(file, &err);
+        FL_SET_ERROR(err);
 
         FL_UNLOCK(&_fs);
     }
+
+    return res;
+}
+//-----------------------------------------------------------------------------
+// fl_fclose: Close an open file
+//-----------------------------------------------------------------------------
+// FIO-S1.3-C (W19/W18): commit order data -> FAT -> directory entry. The
+// directory entry (start cluster and size, one sector write) is published
+// only after the buffered data and the FAT chain have been written
+// successfully; otherwise the previous persisted entry stays as it was and
+// the handle keeps its unpublished state, so fl_fflush can be retried (see
+// ROLLBACK_AND_RECOVERY_CONTRACT.md). Returns 0 or -1 with the first error.
+static int _commit_file(FL_FILE *file, int *perr)
+{
+    int res = 0;
+    int err = FL_OK;
+    int data_ok;
+    int fat_ok;
+    uint32 io;
+
+    // 1. Data: flush the handle's buffered sector
+    data_ok = (_flush_data(file) == 0);
+    if (!data_ok)
+    {
+        res = -1;
+        err = _fl_last_error;
+    }
+
+    // 2. FAT: write back the cached FAT (all maintained copies)
+    io = fatfs_io_error_count();
+    fat_ok = fatfs_fat_purge(&_fs);
+    if (!fat_ok && res == 0)
+    {
+        res = -1;
+        err = _fl_error_since(io, FL_ERR_WRITE);
+    }
+
+    // 3. Directory: publish start cluster and size
+    if (file->filelength_changed)
+    {
+#if FATFS_INC_WRITE_SUPPORT
+        if (data_ok && fat_ok)
+        {
+            io = fatfs_io_error_count();
+            if (fatfs_update_file_entry(&_fs, file->parentcluster, (char*)file->shortfilename, file->startcluster, file->filelength))
+                file->filelength_changed = 0;
+            else if (res == 0)
+            {
+                res = -1;
+                err = _fl_error_since(io, FL_ERR_NOT_FOUND);
+            }
+        }
+        // else: the larger size is not published; the persisted entry keeps the
+        // previous start cluster and size (any newer clusters stay allocated
+        // beyond the published size, or unreferenced)
+#endif
+    }
+
+    *perr = err;
+    return res;
+}
+
+// Close: commit (above), then release the handle in every case. After a
+// failed close the unpublished state is gone; use fl_fflush to retry first.
+static int _close_file(FL_FILE *file)
+{
+    int err = FL_OK;
+    int res = _commit_file(file, &err);
+
+    file->bytenum = 0;
+    file->filelength = 0;
+    file->startcluster = 0;
+    file->file_data_address = 0xFFFFFFFF;
+    file->file_data_dirty = 0;
+    file->filelength_changed = 0;
+
+    // Free file handle
+    _free_file(file);
+
+    FL_SET_ERROR(err);
+    return res;
+}
+
+// FIO-S1.3-A: returns 0 on success, -1 if any close step failed (see
+// ERROR_CONTRACT.md); the handle is released in either case.
+int fl_fclose(void *f)
+{
+    FL_FILE *file = (FL_FILE *)f;
+    int res;
+
+    // If first call to library, initialise
+    CHECK_FL_INIT();
+
+    FL_RESET_ERRORS();
+
+    if (!file)
+    {
+        FL_SET_ERROR(FL_ERR_ARG);
+        return -1;
+    }
+
+    FL_LOCK(&_fs);
+    res = _close_file(file);
+    FL_UNLOCK(&_fs);
+
+    return res;
 }
 //-----------------------------------------------------------------------------
 // fl_fgetc: Get a character in the stream
@@ -1016,24 +1636,33 @@ int fl_fread(void * buffer, int size, int length, void *f )
     int copyCount;
     int count = size * length;
     int bytesRead = 0;
+    uint32 io;
 
     FL_FILE *file = (FL_FILE *)f;
 
     // If first call to library, initialise
     CHECK_FL_INIT();
 
+    FL_RESET_ERRORS();
+
     if (buffer==NULL || file==NULL)
+    {
+        FL_SET_ERROR(FL_ERR_ARG);
         return -1;
+    }
 
     // No read permissions
     if (!(file->flags & FILE_READ))
+    {
+        FL_SET_ERROR(FL_ERR_ACCESS);
         return -1;
+    }
 
     // Nothing to be done
     if (!count)
         return 0;
 
-    // Check if read starts past end of file
+    // Check if read starts past end of file (EOF: -1, no error code)
     if (file->bytenum >= file->filelength)
         return -1;
 
@@ -1047,14 +1676,24 @@ int fl_fread(void * buffer, int size, int length, void *f )
     // Offset to start copying data from first sector
     offset = file->bytenum % FAT_SECTOR_SIZE;
 
+    io = fatfs_io_error_count();
+
     while (bytesRead < count)
     {
         // Read whole sector, read from media directly into target buffer
         if ((offset == 0) && ((count - bytesRead) >= FAT_SECTOR_SIZE))
         {
+            int sectorsRead;
+
+            // FIO-S1.3-D: sectors read directly from the medium must not bypass
+            // accepted data that is still dirty in the handle's sector buffer
+            // (possible since fl_fseek keeps it, W11); on failure keep it, stop
+            if (file->file_data_dirty && _flush_data(file) != 0)
+                break;
+
             // Read as many sectors as possible into target buffer
-            uint32 sectorsRead = _read_sectors(file, sector, (uint8*)((uint8*)buffer + bytesRead), (count - bytesRead) / FAT_SECTOR_SIZE);
-            if (sectorsRead)
+            sectorsRead = _read_sectors(file, sector, (uint8*)((uint8*)buffer + bytesRead), (count - bytesRead) / FAT_SECTOR_SIZE);
+            if (sectorsRead > 0)
             {
                 // We have upto one sector to copy
                 copyCount = FAT_SECTOR_SIZE * sectorsRead;
@@ -1064,21 +1703,34 @@ int fl_fread(void * buffer, int size, int length, void *f )
                 offset = 0;
             }
             else
+            {
+                // FIO-S1.3-A: media failure, or the chain ends before the size
+                FL_SET_ERROR(_fl_error_since(io, FL_ERR_CHAIN));
                 break;
+            }
         }
         else
         {
             // Do we need to re-read the sector?
             if (file->file_data_address != sector)
             {
-                // Flush un-written data to file
-                if (file->file_data_dirty)
-                    fl_fflush(file);
+                int r;
+
+                // Flush un-written data to file.
+                // FIO-S1.3-A: if that fails, keep the data and stop.
+                if (file->file_data_dirty && _flush_data(file) != 0)
+                    break;
 
                 // Get LBA of sector offset within file
-                if (!_read_sectors(file, sector, file->file_data_sector, 1))
-                    // Read failed - out of range (probably)
+                r = _read_sectors(file, sector, file->file_data_sector, 1);
+                if (r <= 0)
+                {
+                    // FIO-S1.3-A: the buffer no longer holds valid data
+                    file->file_data_address = 0xFFFFFFFF;
+                    file->file_data_dirty = 0;
+                    FL_SET_ERROR(_fl_error_since(io, FL_ERR_CHAIN));
                     break;
+                }
 
                 file->file_data_address = sector;
                 file->file_data_dirty = 0;
@@ -1114,68 +1766,92 @@ int fl_fread(void * buffer, int size, int length, void *f )
 int fl_fseek( void *f, long offset, int origin )
 {
     FL_FILE *file = (FL_FILE *)f;
-    int res = -1;
+    uint32 target = 0;
+    int valid = 1;
 
     // If first call to library, initialise
     CHECK_FL_INIT();
 
-    if (!file)
-        return -1;
+    FL_RESET_ERRORS();
 
-    if (origin == SEEK_END && offset != 0)
+    if (!file)
+    {
+        FL_SET_ERROR(FL_ERR_ARG);
         return -1;
+    }
 
     FL_LOCK(&_fs);
 
-    // Invalidate file buffer
-    file->file_data_address = 0xFFFFFFFF;
-    file->file_data_dirty = 0;
-
+    // FIO-S1.3-D (W11): compute and validate the target first, without I/O and
+    // without overflow; an invalid request changes nothing. Positions beyond
+    // the end of the file are clamped to the file length (unchanged rule: no
+    // seek beyond EOF); SEEK_END accepts only offset 0 (unchanged).
     if (origin == SEEK_SET)
     {
-        file->bytenum = (uint32)offset;
-
-        if (file->bytenum > file->filelength)
-            file->bytenum = file->filelength;
-
-        res = 0;
+        if (offset < 0)
+            valid = 0;
+        else if ((unsigned long)offset > file->filelength)
+            target = file->filelength;
+        else
+            target = (uint32)offset;
     }
     else if (origin == SEEK_CUR)
     {
-        // Positive shift
         if (offset >= 0)
         {
-            file->bytenum += offset;
+            uint32 room = (file->bytenum < file->filelength) ? (file->filelength - file->bytenum) : 0;
 
-            if (file->bytenum > file->filelength)
-                file->bytenum = file->filelength;
+            if ((unsigned long)offset > room)
+                target = file->filelength;
+            else
+                target = file->bytenum + (uint32)offset;
         }
-        // Negative shift
         else
         {
-            // Make shift positive
-            offset = -offset;
+            // Magnitude of a negative offset without overflow (LONG_MIN)
+            unsigned long back = (unsigned long)(-(offset + 1)) + 1UL;
 
-            // Limit to negative shift to start of file
-            if ((uint32)offset > file->bytenum)
-                file->bytenum = 0;
+            // Limit a negative shift to the start of the file
+            if (back > file->bytenum)
+                target = 0;
             else
-                file->bytenum-= offset;
+                target = file->bytenum - (uint32)back;
+        }
+    }
+    else if (origin == SEEK_END && offset == 0)
+        target = file->filelength;
+    else
+        valid = 0;
+
+    if (!valid)
+    {
+        FL_UNLOCK(&_fs);
+        FL_SET_ERROR(FL_ERR_ARG);
+        return -1;
+    }
+
+    // FIO-S1.3-D (W11): the buffered sector is kept when the target lies in
+    // it. Otherwise accepted dirty data is written back first (data only, no
+    // metadata commit); if that fails, the position and the dirty buffer stay
+    // as they were, the error is reported and the seek can be retried.
+    if (file->file_data_address != 0xFFFFFFFF && file->file_data_address != (target / FAT_SECTOR_SIZE))
+    {
+        if (file->file_data_dirty && _flush_data(file) != 0)
+        {
+            FL_UNLOCK(&_fs);
+            return -1;
         }
 
-        res = 0;
+        // Invalidate file buffer
+        file->file_data_address = 0xFFFFFFFF;
+        file->file_data_dirty = 0;
     }
-    else if (origin == SEEK_END)
-    {
-        file->bytenum = file->filelength;
-        res = 0;
-    }
-    else
-        res = -1;
+
+    file->bytenum = target;
 
     FL_UNLOCK(&_fs);
 
-    return res;
+    return 0;
 }
 //-----------------------------------------------------------------------------
 // fl_fgetpos: Get the current file position
@@ -1242,7 +1918,7 @@ int fl_fputc(int c, void *f)
     if (res == 1)
         return c;
     else
-        return res;
+        return -1;  // FIO-S1.3-A: EOF on any failure
 }
 #endif
 //-----------------------------------------------------------------------------
@@ -1258,12 +1934,18 @@ int fl_fwrite(const void * data, int size, int count, void *f )
     uint8 *buffer = (uint8 *)data;
     uint32 bytesWritten = 0;
     uint32 copyCount;
+    uint32 io;
 
     // If first call to library, initialise
     CHECK_FL_INIT();
 
+    FL_RESET_ERRORS();
+
     if (!file)
+    {
+        FL_SET_ERROR(FL_ERR_ARG);
         return -1;
+    }
 
     FL_LOCK(&_fs);
 
@@ -1271,8 +1953,11 @@ int fl_fwrite(const void * data, int size, int count, void *f )
     if (!(file->flags & FILE_WRITE))
     {
         FL_UNLOCK(&_fs);
+        FL_SET_ERROR(FL_ERR_ACCESS);
         return -1;
     }
+
+    io = fatfs_io_error_count();
 
     // Append writes to end of file
     if (file->flags & FILE_APPEND)
@@ -1295,9 +1980,10 @@ int fl_fwrite(const void * data, int size, int count, void *f )
             // Buffered sector, flush back to disk
             if (file->file_data_address != 0xFFFFFFFF)
             {
-                // Flush un-written data to file
-                if (file->file_data_dirty)
-                    fl_fflush(file);
+                // Flush un-written data to file.
+                // FIO-S1.3-A: if that fails, keep the data and stop.
+                if (file->file_data_dirty && _flush_data(file) != 0)
+                    break;
 
                 file->file_data_address = 0xFFFFFFFF;
                 file->file_data_dirty = 0;
@@ -1305,6 +1991,14 @@ int fl_fwrite(const void * data, int size, int count, void *f )
 
             // Write as many sectors as possible
             sectorsWrote = _write_sectors(file, sector, (uint8*)(buffer + bytesWritten), (length - bytesWritten) / FAT_SECTOR_SIZE);
+
+            // FIO-S1.3-A: stop at the first failure; nothing is counted for it
+            if (!sectorsWrote)
+            {
+                FL_SET_ERROR(_fl_write_error(io));
+                break;
+            }
+
             copyCount = FAT_SECTOR_SIZE * sectorsWrote;
 
             // Increase total read count
@@ -1316,9 +2010,6 @@ int fl_fwrite(const void * data, int size, int count, void *f )
             // Move onto next sector and reset copy offset
             sector+= sectorsWrote;
             offset = 0;
-
-            if (!sectorsWrote)
-                break;
         }
         else
         {
@@ -1332,9 +2023,10 @@ int fl_fwrite(const void * data, int size, int count, void *f )
             // Do we need to read a new sector?
             if (file->file_data_address != sector)
             {
-                // Flush un-written data to file
-                if (file->file_data_dirty)
-                    fl_fflush(file);
+                // Flush un-written data to file.
+                // FIO-S1.3-A: if that fails, keep the data and stop.
+                if (file->file_data_dirty && _flush_data(file) != 0)
+                    break;
 
                 // If we plan to overwrite the whole sector, we don't need to read it first!
                 if (copyCount != FAT_SECTOR_SIZE)
@@ -1344,7 +2036,18 @@ int fl_fwrite(const void * data, int size, int count, void *f )
                     // allocate some more space for new data.
 
                     // Get LBA of sector offset within file
-                    if (!_read_sectors(file, sector, file->file_data_sector, 1))
+                    int r = _read_sectors(file, sector, file->file_data_sector, 1);
+
+                    // FIO-S1.3-A: a read failure is not "beyond the end of the
+                    // chain": never zero-fill and overwrite existing data
+                    if (r < 0)
+                    {
+                        file->file_data_address = 0xFFFFFFFF;
+                        file->file_data_dirty = 0;
+                        FL_SET_ERROR(_fl_error_since(io, FL_ERR_READ));
+                        break;
+                    }
+                    if (r == 0)
                         memset(file->file_data_sector, 0x00, FAT_SECTOR_SIZE);
                 }
 
@@ -1389,7 +2092,9 @@ int fl_fwrite(const void * data, int size, int count, void *f )
 
     FL_UNLOCK(&_fs);
 
-    return (size*count);
+    // FIO-S1.3-A: bytes accepted (written to the medium or held in the handle's
+    // sector buffer); fewer than requested means an error (see fl_last_error)
+    return (int)bytesWritten;
 }
 #endif
 //-----------------------------------------------------------------------------
@@ -1404,7 +2109,7 @@ int fl_fputs(const char * str, void *f)
     if (res == len)
         return len;
     else
-        return res;
+        return -1;  // FIO-S1.3-A: EOF on any failure
 }
 #endif
 //-----------------------------------------------------------------------------
@@ -1415,25 +2120,65 @@ int fl_remove( const char * filename )
 {
     FL_FILE* file;
     int res = -1;
+    int err;
+    uint32 io;
+
+    // If first call to library, initialise
+    CHECK_FL_INIT();
+
+    FL_RESET_ERRORS();
+
+    if (!_filelib_valid)
+    {
+        FL_SET_ERROR(FL_ERR_NOT_MOUNTED);
+        return -1;
+    }
+
+    if (!filename)
+    {
+        FL_SET_ERROR(FL_ERR_ARG);
+        return -1;
+    }
+
+    // No write access?
+    if (!_fs.disk_io.write_media)
+    {
+        FL_SET_ERROR(FL_ERR_ACCESS);
+        return -1;
+    }
 
     FL_LOCK(&_fs);
 
-    // Use read_file as this will check if the file is already open!
-    file = (FL_FILE*)fl_fopen((char*)filename, "r");
+    // Use _open_file as this will check if the file is already open!
+    file = _open_file(filename);
     if (file)
     {
-        // Delete allocated space
-        if (fatfs_free_cluster_chain(&_fs, file->startcluster))
-        {
-            // Remove directory entries
-            if (fatfs_mark_file_deleted(&_fs, file->parentcluster, (char*)file->shortfilename))
-            {
-                // Close the file handle (this should not write anything to the file
-                // as we have not changed the file since opening it!)
-                fl_fclose(file);
+        file->flags = FILE_READ;
 
-                res = 0;
+        // FIO-S1.3-A: remove the directory entry first. If that fails, nothing
+        // is freed (the file still exists) and the handle is released.
+        io = fatfs_io_error_count();
+        if (!fatfs_mark_file_deleted(&_fs, file->parentcluster, (char*)file->shortfilename))
+        {
+            err = _fl_error_since(io, FL_ERR_NOT_FOUND);
+            _close_file(file);
+            FL_SET_ERROR(err);
+        }
+        else
+        {
+            // Delete allocated space
+            io = fatfs_io_error_count();
+            if (!fatfs_free_cluster_chain(&_fs, file->startcluster))
+            {
+                // The entry is gone; clusters not freed remain allocated (lost).
+                // FIO-S1.3-B: without a media error the chain itself was invalid.
+                err = _fl_error_since(io, FL_ERR_CHAIN);
+                _close_file(file);
+                FL_SET_ERROR(err);
             }
+            // Close the handle: writes back the freed FAT entries
+            else if (_close_file(file) == 0)
+                res = 0;
         }
     }
 
@@ -1452,6 +2197,14 @@ int fl_createdirectory(const char *path)
 
     // If first call to library, initialise
     CHECK_FL_INIT();
+
+    FL_RESET_ERRORS();
+
+    if (!_filelib_valid || !path)
+    {
+        FL_SET_ERROR(!path ? FL_ERR_ARG : FL_ERR_NOT_MOUNTED);
+        return 0;
+    }
 
     FL_LOCK(&_fs);
     res =_create_directory((char*)path);

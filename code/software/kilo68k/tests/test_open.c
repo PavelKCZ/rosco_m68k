@@ -191,7 +191,7 @@ int fl_is_dir(const char *path) {
         if (volume[i].is_dir && strcmp(volume[i].name, path) == 0) return 1;
     return 0;
 }
-void fl_fclose(void *f) { assert(f == &handle && open_handles == 1); --open_handles; ++closes; }
+int fl_fclose(void *f) { assert(f == &handle && open_handles == 1); --open_handles; ++closes; return 0; }
 int fl_fseek(void *f, long offset, int origin) {
     assert(f == &handle && offset == 0);
     position = origin == SEEK_END ? current->size : 0;

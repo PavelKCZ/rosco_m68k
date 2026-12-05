@@ -93,10 +93,11 @@ int fl_is_dir(const char *path) {
     return 0;
 }
 
-void fl_fclose(void *f) {
+int fl_fclose(void *f) {
     assert(f == &handle_token && open_handles == 1);
     --open_handles;
     ++closes;
+    return 0;
 }
 
 int fl_fseek(void *f, long offset, int origin) {

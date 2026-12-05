@@ -72,6 +72,32 @@ typedef struct sFL_FILE
 } FL_FILE;
 
 //-----------------------------------------------------------------------------
+// FIO-S1.3-A: error reporting (see ERROR_CONTRACT.md)
+//-----------------------------------------------------------------------------
+// fl_last_error() returns the code of the most recent failed API call. A call
+// that can fail resets it to FL_OK on entry; it is meaningful directly after a
+// call that reported failure (NULL, -1, a short count, or 0 from
+// fl_createdirectory).
+#define FATFS_ERROR_API         1
+
+#define FL_OK                   0
+#define FL_ERR_NOT_FOUND        1   // file or path component does not exist
+#define FL_ERR_EXISTS           2   // create: the name already exists
+#define FL_ERR_ARG              3   // invalid argument or path
+#define FL_ERR_BUSY             4   // the file is already open; or (fl_attach_media) files are
+                                    // open / FAT changes are unwritten (FIO-S1.3-B)
+#define FL_ERR_NO_HANDLE        5   // no free file handle
+#define FL_ERR_NOT_FILE         6   // the entry exists but is not a regular file
+#define FL_ERR_ACCESS           7   // not permitted by the mount or open mode
+#define FL_ERR_NOT_MOUNTED      8   // no volume attached
+#define FL_ERR_MOUNT            9   // fl_attach_media could not load the volume
+#define FL_ERR_READ             10  // media read failure
+#define FL_ERR_WRITE            11  // media write failure
+#define FL_ERR_NO_SPACE         12  // no free cluster could be allocated
+#define FL_ERR_DIR_FULL         13  // no directory entry space
+#define FL_ERR_CHAIN            14  // the cluster chain ends before the file size
+
+//-----------------------------------------------------------------------------
 // Prototypes
 //-----------------------------------------------------------------------------
 
@@ -83,7 +109,7 @@ void                fl_shutdown(void);
 
 // Standard API
 void*               fl_fopen(const char *path, const char *modifiers);
-void                fl_fclose(void *file);
+int                 fl_fclose(void *file);   // FIO-S1.3-A: was void; 0 = success, -1 = failure
 int                 fl_fflush(void *file);
 int                 fl_fgetc(void *file);
 char *              fl_fgets(char *s, int n, void *f);
@@ -96,6 +122,9 @@ int                 fl_fgetpos(void *file , uint32 * position);
 long                fl_ftell(void *f);
 int                 fl_feof(void *f);
 int                 fl_remove(const char * filename);
+int                 fl_last_error(void);     // FIO-S1.3-A
+int                 fl_last_rollback_error(void);   // FIO-S1.3-C: secondary (cleanup) failure of the last call
+#define FATFS_ROLLBACK_API      1
 
 // Equivelant dirent.h
 typedef struct fs_dir_list_status    FL_DIR;

@@ -38,6 +38,96 @@
 #include "fat_misc.h"
 
 //-----------------------------------------------------------------------------
+// FIO-S1.3-A: media I/O failure record (see fat_access.h)
+//-----------------------------------------------------------------------------
+static uint32 _fatfs_io_errors = 0;
+static int    _fatfs_io_last = 0;
+
+void fatfs_io_error_note(int code)
+{
+    _fatfs_io_errors++;
+    _fatfs_io_last = code;
+}
+uint32 fatfs_io_error_count(void)
+{
+    return _fatfs_io_errors;
+}
+int fatfs_io_error_last(void)
+{
+    return _fatfs_io_last;
+}
+//-----------------------------------------------------------------------------
+// FIO-S1.3-D: cleanup failure record. A cleanup step (undoing an allocation in
+// the cached FAT) that fails calls fatfs_cleanup_failure_note with the media
+// error counter taken before the step. The first failure since the last reset
+// is kept: its media error code, or 0 when no media access failed.
+//-----------------------------------------------------------------------------
+static uint32 _fatfs_cleanup_failures = 0;
+static int    _fatfs_cleanup_first = 0;
+
+void fatfs_cleanup_failure_note(uint32 io_before)
+{
+    if (_fatfs_cleanup_failures++ == 0)
+        _fatfs_cleanup_first = (_fatfs_io_errors != io_before) ? _fatfs_io_last : 0;
+}
+uint32 fatfs_cleanup_failure_count(void)
+{
+    return _fatfs_cleanup_failures;
+}
+int fatfs_cleanup_failure_first(void)
+{
+    return _fatfs_cleanup_first;
+}
+void fatfs_cleanup_failure_reset(void)
+{
+    _fatfs_cleanup_failures = 0;
+    _fatfs_cleanup_first = 0;
+}
+//-----------------------------------------------------------------------------
+// FIO-S1.3-B: valid cluster range of the attached volume (see fat_access.h)
+//-----------------------------------------------------------------------------
+static struct fatfs * _fatfs_limit_fs = 0;
+static uint32         _fatfs_limit_max = 0;
+
+uint32 fatfs_max_cluster(struct fatfs *fs)
+{
+    uint32 per_sector = (fs->fat_type == FAT_TYPE_16) ? 256 : 128;
+
+    if (fs == _fatfs_limit_fs)
+        return _fatfs_limit_max;
+
+    // Not initialised by fatfs_init: the FAT capacity is the only known bound
+    return fs->fat_sectors ? (fs->fat_sectors * per_sector) - 1 : 0;
+}
+
+// Forget the recorded range of this structure (called by fatfs_fat_init, i.e.
+// by fatfs_init and by the format functions, which change the geometry).
+void fatfs_clear_cluster_limit(struct fatfs *fs)
+{
+    if (_fatfs_limit_fs == fs)
+    {
+        _fatfs_limit_fs = 0;
+        _fatfs_limit_max = 0;
+    }
+}
+
+// Record the valid cluster range: clusters 2 .. count_of_clusters + 1, and never
+// beyond the entries the FAT can hold (padding entries are not clusters).
+static void fatfs_set_cluster_limit(struct fatfs *fs, uint32 count_of_clusters)
+{
+    uint32 per_sector = (fs->fat_type == FAT_TYPE_16) ? 256 : 128;
+    uint32 fat_entries = fs->fat_sectors * per_sector;
+    uint32 max = count_of_clusters + 1;
+
+    if (fat_entries == 0 || fs->fat_sectors > 0xFFFFFFFF / per_sector)
+        max = 0;
+    else if (max > fat_entries - 1)
+        max = fat_entries - 1;
+
+    _fatfs_limit_fs = fs;
+    _fatfs_limit_max = max;
+}
+//-----------------------------------------------------------------------------
 // fatfs_init: Load FAT Parameters
 //-----------------------------------------------------------------------------
 int fatfs_init(struct fatfs *fs)
@@ -56,6 +146,8 @@ int fatfs_init(struct fatfs *fs)
 
     fs->next_free_cluster = 0; // Invalid
 
+    // FIO-S1.3-B: no valid cluster range until the volume has been validated
+    // (fatfs_fat_init clears it)
     fatfs_fat_init(fs);
 
     // Make sure we have a read function (write function is optional)
@@ -159,7 +251,18 @@ int fatfs_init(struct fatfs *fs)
     else
         total_sectors = GET_32BIT_WORD(fs->currentsector.sector, BPB_TOTSEC32);
 
-    data_sectors = total_sectors - (GET_16BIT_WORD(fs->currentsector.sector, BPB_RSVDSECCNT) + (fs->currentsector.sector[BPB_NUMFATS] * FATSz) + root_dir_sectors);
+    // FIO-S1.3-B: overflow-safe geometry (reject instead of wrapping around)
+    if (num_of_fats == 0 || FATSz == 0 || FATSz > 0xFFFFFFFF / num_of_fats)
+        return FAT_INIT_WRONG_FILESYS_TYPE;
+    {
+        uint32 overhead = (uint32)GET_16BIT_WORD(fs->currentsector.sector, BPB_RSVDSECCNT) + root_dir_sectors;
+        if ((uint32)num_of_fats * FATSz > 0xFFFFFFFF - overhead)
+            return FAT_INIT_WRONG_FILESYS_TYPE;
+        overhead += (uint32)num_of_fats * FATSz;
+        if (total_sectors <= overhead)
+            return FAT_INIT_WRONG_FILESYS_TYPE;
+        data_sectors = total_sectors - overhead;
+    }
 
     // Find out which version of FAT this is...
     if (fs->sectors_per_cluster != 0)
@@ -176,12 +279,38 @@ int fatfs_init(struct fatfs *fs)
 
             // Volume is FAT16
             fs->fat_type = FAT_TYPE_16;
+
+            // FIO-S1.3-B: FAT16 always mirrors all copies
+            fs->num_of_fats = num_of_fats;
+            fatfs_set_cluster_limit(fs, count_of_clusters);
             return FAT_INIT_OK;
         }
         else
         {
+            uint16 ext_flags = GET_16BIT_WORD(fs->currentsector.sector, BPB_FAT32_EXTFLAGS);
+
             // Volume is FAT32
             fs->fat_type = FAT_TYPE_32;
+
+            // FIO-S1.3-B: FAT selection (BPB_ExtFlags). Bit 7 set = mirroring
+            // disabled; bits 0-3 = the only active FAT. The library then reads
+            // and writes only that copy: fat_begin_lba points at it and
+            // num_of_fats (the number of copies the library maintains) is 1.
+            // Otherwise all copies are maintained, FAT 0 being authoritative.
+            if (ext_flags & 0x0080)
+            {
+                uint8 active = (uint8)(ext_flags & 0x000F);
+
+                if (active >= num_of_fats)
+                    return FAT_INIT_WRONG_FILESYS_TYPE;
+
+                fs->fat_begin_lba += (uint32)active * fs->fat_sectors;
+                fs->num_of_fats = 1;
+            }
+            else
+                fs->num_of_fats = num_of_fats;
+
+            fatfs_set_cluster_limit(fs, count_of_clusters);
             return FAT_INIT_OK;
         }
     }
@@ -262,7 +391,12 @@ int fatfs_sector_reader(struct fatfs *fs, uint32 start_cluster, uint32 offset, u
     else if (lba != fs->currentsector.address)
     {
         fs->currentsector.address = lba;
-        return fs->disk_io.read_media(fs->currentsector.address, fs->currentsector.sector, 1);
+        if (fs->disk_io.read_media(fs->currentsector.address, fs->currentsector.sector, 1))
+            return 1;
+
+        // FIO-S1.3-A: a failed read must not leave the buffer marked valid
+        fs->currentsector.address = FAT32_INVALID_CLUSTER;
+        return 0;
     }
     else
         return 1;
@@ -296,7 +430,10 @@ int fatfs_read_sector(struct fatfs *fs, uint32 cluster, uint32 sector, uint8 *ta
             fs->currentsector.address = lba;
 
             // Read from disk
-            return fs->disk_io.read_media(fs->currentsector.address, fs->currentsector.sector, 1);
+            if (fs->disk_io.read_media(fs->currentsector.address, fs->currentsector.sector, 1))
+                return 1;
+            fs->currentsector.address = FAT32_INVALID_CLUSTER; // FIO-S1.3-A
+            return 0;
         }
     }
     // FAT16/32 Other
@@ -317,7 +454,10 @@ int fatfs_read_sector(struct fatfs *fs, uint32 cluster, uint32 sector, uint8 *ta
             fs->currentsector.address = fatfs_lba_of_cluster(fs, cluster)+sector;
 
             // Read from disk
-            return fs->disk_io.read_media(fs->currentsector.address, fs->currentsector.sector, 1);
+            if (fs->disk_io.read_media(fs->currentsector.address, fs->currentsector.sector, 1))
+                return 1;
+            fs->currentsector.address = FAT32_INVALID_CLUSTER; // FIO-S1.3-A
+            return 0;
         }
     }
 }
@@ -355,7 +495,10 @@ int fatfs_write_sector(struct fatfs *fs, uint32 cluster, uint32 sector, uint8 *t
             fs->currentsector.address = lba;
 
             // Write to disk
-            return fs->disk_io.write_media(fs->currentsector.address, fs->currentsector.sector, 1);
+            if (fs->disk_io.write_media(fs->currentsector.address, fs->currentsector.sector, 1))
+                return 1;
+            fs->currentsector.address = FAT32_INVALID_CLUSTER; // FIO-S1.3-A: buffer is not on disk
+            return 0;
         }
     }
     // FAT16/32 Other
@@ -376,7 +519,10 @@ int fatfs_write_sector(struct fatfs *fs, uint32 cluster, uint32 sector, uint8 *t
             fs->currentsector.address = fatfs_lba_of_cluster(fs, cluster)+sector;
 
             // Write to disk
-            return fs->disk_io.write_media(fs->currentsector.address, fs->currentsector.sector, 1);
+            if (fs->disk_io.write_media(fs->currentsector.address, fs->currentsector.sector, 1))
+                return 1;
+            fs->currentsector.address = FAT32_INVALID_CLUSTER; // FIO-S1.3-A: buffer is not on disk
+            return 0;
         }
     }
 }
@@ -404,6 +550,42 @@ uint32 fatfs_get_root_cluster(struct fatfs *fs)
 //-------------------------------------------------------------
 // fatfs_get_file_entry: Find the file entry for a filename
 //-------------------------------------------------------------
+// FIO-S1.3-E (W05): 1 if the 8.3 name of 'entry' matches 'name_to_find'
+static int fatfs_sfn_name_matches(STRUCT_PACKED_VOLATILE struct fat_dir_entry *entry, char *name_to_find)
+{
+    char short_filename[13];
+    int dotRequired = 0;
+    uint8 i;
+
+    memset(short_filename, 0, sizeof(short_filename));
+
+    // Copy name to string
+    for (i=0; i<8; i++)
+        short_filename[i] = entry->Name[i];
+
+    // Extension
+    for (i=8; i<11; i++)
+    {
+        short_filename[i+1] = entry->Name[i];
+        if (entry->Name[i] != ' ')
+            dotRequired = 1;
+    }
+
+    // Dot only required if extension present
+    if (dotRequired)
+    {
+        // If not . or .. entry
+        if (short_filename[0]!='.')
+            short_filename[8] = '.';
+        else
+            short_filename[8] = ' ';
+    }
+    else
+        short_filename[8] = ' ';
+
+    return fatfs_compare_names(short_filename, name_to_find);
+}
+
 uint32 fatfs_get_file_entry(struct fatfs *fs, uint32 Cluster, char *name_to_find, STRUCT_PACKED_VOLATILE struct fat_dir_entry *sfEntry)
 {
     uint8 item=0;
@@ -455,6 +637,15 @@ uint32 fatfs_get_file_entry(struct fatfs *fs, uint32 Cluster, char *name_to_find
                     }
 
                     fatfs_lfn_cache_init(&lfn, 0);
+
+                    // FIO-S1.3-E (W05): an entry with a long name is also found by
+                    // its short name (FAT convention); this keeps a file reachable
+                    // after its long-name entries were only partly removed
+                    if (fatfs_sfn_name_matches(directoryEntry, name_to_find))
+                    {
+                        memcpy((uint8*)sfEntry,(uint8*)directoryEntry,sizeof(struct fat_dir_entry));
+                        return 1;
+                    }
                 }
                 else
 #endif
@@ -666,7 +857,11 @@ int fatfs_update_file_length(struct fatfs *fs, uint32 Cluster, char *shortname, 
                         memcpy((uint8*)(fs->currentsector.sector+recordoffset), (uint8*)directoryEntry, sizeof(struct fat_dir_entry));
 
                         // Write sector back
-                        return fs->disk_io.write_media(fs->currentsector.address, fs->currentsector.sector, 1);
+                        if (fs->disk_io.write_media(fs->currentsector.address, fs->currentsector.sector, 1))
+                            return 1;
+                        // FIO-S1.3-A: the modified buffer is not on disk; drop it
+                        fs->currentsector.address = FAT32_INVALID_CLUSTER;
+                        return 0;
                     }
                 }
             } // End of if
@@ -679,11 +874,13 @@ int fatfs_update_file_length(struct fatfs *fs, uint32 Cluster, char *shortname, 
 }
 #endif
 //-------------------------------------------------------------
-// fatfs_mark_file_deleted: Find a SFN entry and mark if as deleted
+// FIO-S1.3-C: fatfs_update_file_entry: Find a SFN entry and set its start
+// cluster and size in one directory sector write. Used by fl_fclose to publish
+// a file's chain and size only after the data and the FAT are on the medium.
 // NOTE: shortname is XXXXXXXXYYY not XXXXXXXX.YYY
 //-------------------------------------------------------------
 #if FATFS_INC_WRITE_SUPPORT
-int fatfs_mark_file_deleted(struct fatfs *fs, uint32 Cluster, char *shortname)
+int fatfs_update_file_entry(struct fatfs *fs, uint32 Cluster, char *shortname, uint32 startCluster, uint32 fileLength)
 {
     uint8 item=0;
     uint16 recordoffset = 0;
@@ -723,10 +920,11 @@ int fatfs_mark_file_deleted(struct fatfs *fs, uint32 Cluster, char *shortname)
 #endif
                 if (fatfs_entry_sfn_only(directoryEntry) )
                 {
-                    if (strncmp((const char *)directoryEntry->Name, shortname, 11)==0)
+                    if (strncmp((const char*)directoryEntry->Name, shortname, 11)==0)
                     {
-                        // Mark as deleted
-                        directoryEntry->Name[0] = FILE_HEADER_DELETED;
+                        directoryEntry->FileSize = FAT_HTONL(fileLength);
+                        directoryEntry->FstClusHI = FAT_HTONS((uint16)((startCluster >> 16) & 0xFFFF));
+                        directoryEntry->FstClusLO = FAT_HTONS((uint16)(startCluster & 0xFFFF));
 
 #if FATFS_INC_TIME_DATE_SUPPORT
                         // Update access / modify time & date
@@ -737,8 +935,196 @@ int fatfs_mark_file_deleted(struct fatfs *fs, uint32 Cluster, char *shortname)
                         memcpy((uint8*)(fs->currentsector.sector+recordoffset), (uint8*)directoryEntry, sizeof(struct fat_dir_entry));
 
                         // Write sector back
-                        return fs->disk_io.write_media(fs->currentsector.address, fs->currentsector.sector, 1);
+                        if (fs->disk_io.write_media(fs->currentsector.address, fs->currentsector.sector, 1))
+                            return 1;
+                        // The modified buffer is not on disk; drop it
+                        fs->currentsector.address = FAT32_INVALID_CLUSTER;
+                        return 0;
                     }
+                }
+            } // End of if
+        }
+        else
+            break;
+    } // End of while loop
+
+    return 0;
+}
+#endif
+//-------------------------------------------------------------
+// fatfs_mark_file_deleted: Find a SFN entry and mark if as deleted
+// NOTE: shortname is XXXXXXXXYYY not XXXXXXXX.YYY
+//-------------------------------------------------------------
+#if FATFS_INC_WRITE_SUPPORT
+// FIO-S1.3-E (W05): remove the SFN entry 'shortname' and the LFN entries that
+// belong to it. An LFN run is associated only if it immediately precedes the
+// SFN entry and is complete and well formed: the first (physical) entry has
+// the LAST flag (0x40) and ordinal N (1..20), the following ones have N-1 .. 1,
+// all carry the SFN checksum, type 0 and cluster 0. Anything else (a broken,
+// incomplete, deleted or foreign run) is left untouched.
+// Write order: sectors holding only LFN entries of the run are written first
+// (in directory order); the sector holding the SFN entry is written last, with
+// the run's LFN entries in that sector changed in the same sector write. If a
+// write fails, nothing more is written and 0 is returned (the caller must not
+// release the chain). Intermediate state after a failure: LFN entries in
+// earlier sectors deleted, SFN entry still present (the file stays reachable
+// by its short name).
+#define FATFS_LFN_RUN_MAX 20
+
+static uint8 fatfs_sfn_checksum(const uint8 *name)
+{
+    uint8 checksum = 0;
+    int i;
+
+    for (i = 11; i != 0; i--)
+        checksum = ((checksum & 1) ? 0x80 : 0) + (checksum >> 1) + *name++;
+    return checksum;
+}
+
+int fatfs_mark_file_deleted(struct fatfs *fs, uint32 Cluster, char *shortname)
+{
+    uint8 item=0;
+    uint16 recordoffset = 0;
+    int x=0;
+    STRUCT_PACKED_VOLATILE struct fat_dir_entry *directoryEntry;
+#if FATFS_INC_LFN_SUPPORT
+    uint32 run_sector[FATFS_LFN_RUN_MAX];
+    uint8  run_item[FATFS_LFN_RUN_MAX];
+    int    run_len = 0;
+    int    run_ok = 0;
+    uint8  run_first = 0;
+    uint8  run_expect = 0;
+    uint8  run_chk = 0;
+#endif
+
+    // No write access?
+    if (!fs->disk_io.write_media)
+        return 0;
+
+    // Main cluster following loop
+    while (1)
+    {
+        // Read sector
+        if (fatfs_sector_reader(fs, Cluster, x++, 0)) // If sector read was successfull
+        {
+            // Analyse Sector
+            for (item = 0; item < FAT_DIR_ENTRIES_PER_SECTOR; item++)
+            {
+                // Create the multiplier for sector access
+                recordoffset = FAT_DIR_ENTRY_SIZE * item;
+
+                // Overlay directory entry over buffer
+                directoryEntry = (struct fat_dir_entry*)(fs->currentsector.sector+recordoffset);
+
+#if FATFS_INC_LFN_SUPPORT
+                // Long File Name Text Found: track the run that precedes an SFN
+                if (fatfs_entry_lfn_text(directoryEntry) )
+                {
+                    uint8 *raw = fs->currentsector.sector + recordoffset;
+                    uint8 ord = raw[0];
+                    int shape = (raw[12] == 0 && raw[26] == 0 && raw[27] == 0);
+
+                    if (ord == FILE_HEADER_DELETED || ord == FILE_HEADER_BLANK)
+                        run_len = run_ok = 0;
+                    else if (ord & 0x40)
+                    {
+                        uint8 n = ord & 0x3F;
+
+                        run_len = run_ok = 0;
+                        if (n >= 1 && n <= FATFS_LFN_RUN_MAX && shape)
+                        {
+                            run_sector[0] = (uint32)(x - 1);
+                            run_item[0] = item;
+                            run_len = 1;
+                            run_ok = 1;
+                            run_first = n;
+                            run_expect = (uint8)(n - 1);
+                            run_chk = raw[13];
+                        }
+                    }
+                    else if (run_ok && run_len < FATFS_LFN_RUN_MAX && run_expect != 0 && ord == run_expect && raw[13] == run_chk && shape)
+                    {
+                        run_sector[run_len] = (uint32)(x - 1);
+                        run_item[run_len] = item;
+                        run_len++;
+                        run_expect--;
+                    }
+                    else
+                        run_len = run_ok = 0;
+                    continue;
+                }
+
+                // If Invalid record found delete any long file name information collated
+                if (fatfs_entry_lfn_invalid(directoryEntry) )
+                {
+                    run_len = run_ok = 0;
+                    continue;
+                }
+#endif
+                // Normal Entry, only 8.3 Text
+                if (fatfs_entry_sfn_only(directoryEntry) )
+                {
+                    if (strncmp((const char *)directoryEntry->Name, shortname, 11)==0)
+                    {
+                        uint32 sfn_sector = (uint32)(x - 1);
+                        uint8 sfn_item = item;
+                        int lfn_count = 0;
+                        int i;
+
+#if FATFS_INC_LFN_SUPPORT
+                        if (run_ok && run_len == run_first && run_expect == 0 &&
+                            fatfs_sfn_checksum((const uint8 *)directoryEntry->Name) == run_chk)
+                            lfn_count = run_len;
+
+                        // 1. Sectors that hold only LFN entries of the run
+                        for (i = 0; i < lfn_count; i++)
+                        {
+                            int j;
+
+                            if (run_sector[i] == sfn_sector || (i > 0 && run_sector[i] == run_sector[i - 1]))
+                                continue;
+
+                            if (!fatfs_sector_reader(fs, Cluster, run_sector[i], 0))
+                                return 0;
+                            for (j = i; j < lfn_count && run_sector[j] == run_sector[i]; j++)
+                                fs->currentsector.sector[FAT_DIR_ENTRY_SIZE * run_item[j]] = FILE_HEADER_DELETED;
+                            if (!fs->disk_io.write_media(fs->currentsector.address, fs->currentsector.sector, 1))
+                            {
+                                fs->currentsector.address = FAT32_INVALID_CLUSTER;
+                                return 0;
+                            }
+                        }
+
+                        // 2. The SFN sector (reloaded if another sector was written)
+                        if (!fatfs_sector_reader(fs, Cluster, sfn_sector, 0))
+                            return 0;
+                        for (i = 0; i < lfn_count; i++)
+                            if (run_sector[i] == sfn_sector)
+                                fs->currentsector.sector[FAT_DIR_ENTRY_SIZE * run_item[i]] = FILE_HEADER_DELETED;
+#else
+                        (void)i;
+                        (void)lfn_count;
+#endif
+                        directoryEntry = (struct fat_dir_entry*)(fs->currentsector.sector + FAT_DIR_ENTRY_SIZE * sfn_item);
+
+                        // Mark as deleted
+                        directoryEntry->Name[0] = FILE_HEADER_DELETED;
+
+#if FATFS_INC_TIME_DATE_SUPPORT
+                        // Update access / modify time & date
+                        fatfs_update_timestamps(directoryEntry, 0, 1, 1);
+#endif
+
+                        // Write sector back (the LFN entries in this sector and the SFN entry together)
+                        if (fs->disk_io.write_media(fs->currentsector.address, fs->currentsector.sector, 1))
+                            return 1;
+                        // FIO-S1.3-A: the modified buffer is not on disk; drop it
+                        fs->currentsector.address = FAT32_INVALID_CLUSTER;
+                        return 0;
+                    }
+#if FATFS_INC_LFN_SUPPORT
+                    run_len = run_ok = 0;
+#endif
                 }
             } // End of if
         }

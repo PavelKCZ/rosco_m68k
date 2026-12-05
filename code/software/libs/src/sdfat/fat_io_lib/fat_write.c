@@ -57,11 +57,13 @@ int fatfs_add_free_space(struct fatfs *fs, uint32 *startCluster, uint32 clusters
         // Start looking for free clusters from the beginning
         if (fatfs_find_blank_cluster(fs, fs->next_free_cluster, &nextcluster))
         {
-            // Point last to this
-            fatfs_fat_set_cluster(fs, start, nextcluster);
+            // Point last to this (FIO-S1.3-A: results checked)
+            if (!fatfs_fat_set_cluster(fs, start, nextcluster))
+                return 0;
 
             // Point this to end of file
-            fatfs_fat_set_cluster(fs, nextcluster, FAT32_LAST_CLUSTER);
+            if (!fatfs_fat_set_cluster(fs, nextcluster, FAT32_LAST_CLUSTER))
+                return 0;
 
             // Adjust argument reference
             start = nextcluster;
@@ -111,7 +113,8 @@ int fatfs_allocate_free_space(struct fatfs *fs, int newFile, uint32 *startCluste
         // If this is all that is needed then all done
         if (clusterCount==1)
         {
-            fatfs_fat_set_cluster(fs, nextcluster, FAT32_LAST_CLUSTER);
+            if (!fatfs_fat_set_cluster(fs, nextcluster, FAT32_LAST_CLUSTER))
+                return 0;
             *startCluster = nextcluster;
             fatfs_set_fs_info_next_free_cluster(fs, *startCluster);
             return 1;
@@ -130,7 +133,9 @@ int fatfs_allocate_free_space(struct fatfs *fs, int newFile, uint32 *startCluste
 // fatfs_find_free_dir_offset: Find a free space in the directory for a new entry
 // which takes up 'entryCount' blocks (or allocate some more)
 //-----------------------------------------------------------------------------
-static int fatfs_find_free_dir_offset(struct fatfs *fs, uint32 dirCluster, int entryCount, uint32 *pSector, uint8 *pOffset)
+// FIO-S1.3-E (W20): 'may_extend' = 0 only checks; at the end of an extendable
+// directory it then reports success (the directory can grow) without allocating.
+static int fatfs_find_free_dir_offset(struct fatfs *fs, uint32 dirCluster, int entryCount, uint32 *pSector, uint8 *pOffset, int may_extend)
 {
     STRUCT_PACKED_VOLATILE struct fat_dir_entry *directoryEntry;
     uint8 item=0;
@@ -147,6 +152,8 @@ static int fatfs_find_free_dir_offset(struct fatfs *fs, uint32 dirCluster, int e
     // Main cluster following loop
     while (1)
     {
+        uint32 io = fatfs_io_error_count();
+
         // Read sector
         if (fatfs_sector_reader(fs, dirCluster, x++, 0))
         {
@@ -227,6 +234,17 @@ static int fatfs_find_free_dir_offset(struct fatfs *fs, uint32 dirCluster, int e
                 }
             } // End of for
         } // End of if
+        // FIO-S1.3-A: a read failure is not the end of the directory
+        else if (fatfs_io_error_count() != io)
+            return 0;
+        // FIO-S1.3-E (W20): the FAT16 root directory has a fixed size and no
+        // cluster chain; when it is full, never enter the extension path below
+        // (it would treat cluster 0 as cluster 2 and extend that file's chain)
+        else if (fs->fat_type == FAT_TYPE_16 && dirCluster == 0)
+            return 0;
+        // Check only: an extendable directory can grow
+        else if (!may_extend)
+            return 1;
         // Run out of free space in the directory, allocate some more
         else
         {
@@ -236,17 +254,18 @@ static int fatfs_find_free_dir_offset(struct fatfs *fs, uint32 dirCluster, int e
             if (!fatfs_find_blank_cluster(fs, fs->rootdir_first_cluster, &newCluster))
                 return 0;
 
-            // Add cluster to end of directory tree
-            if (!fatfs_fat_add_cluster_to_chain(fs, dirCluster, newCluster))
-                return 0;
-
-            // Erase new directory cluster
+            // FIO-S1.3-C: erase the new directory cluster *before* it is linked,
+            // so the directory can never contain a cluster with stale contents
             memset(fs->currentsector.sector, 0x00, FAT_SECTOR_SIZE);
             for (i=0;i<fs->sectors_per_cluster;i++)
             {
                 if (!fatfs_write_sector(fs, newCluster, i, 0))
                     return 0;
             }
+
+            // Add cluster to end of directory tree
+            if (!fatfs_fat_add_cluster_to_chain(fs, dirCluster, newCluster))
+                return 0;
 
             // If non of the name fitted on previous sectors
             if (!start_recorded)
@@ -262,6 +281,29 @@ static int fatfs_find_free_dir_offset(struct fatfs *fs, uint32 dirCluster, int e
     } // End of while loop
 
     return 0;
+}
+//-----------------------------------------------------------------------------
+// FIO-S1.3-E (W20): fatfs_dir_entry_space: 1 if an entry for 'filename' fits
+// in the directory without allocating (free slots exist, or the directory is
+// extendable); 0 if the FAT16 fixed root is full or a read failed (the caller
+// distinguishes the two with the media error counter). Reads only.
+//-----------------------------------------------------------------------------
+int fatfs_dir_entry_space(struct fatfs *fs, uint32 dirCluster, char *filename)
+{
+    uint32 dirSector = 0;
+    uint8 dirOffset = 0;
+    int entryCount;
+
+#if FATFS_INC_LFN_SUPPORT
+    entryCount = fatfs_lfn_entries_required(filename);
+    if (!entryCount)
+        return 0;
+#else
+    (void)filename;
+    entryCount = 0;
+#endif
+
+    return fatfs_find_free_dir_offset(fs, dirCluster, entryCount + 1, &dirSector, &dirOffset, 0);
 }
 //-----------------------------------------------------------------------------
 // fatfs_add_file_entry: Add a directory entry to a location found by FindFreeOffset
@@ -299,7 +341,7 @@ int fatfs_add_file_entry(struct fatfs *fs, uint32 dirCluster, char *filename, ch
 
     // Find space in the directory for this filename (or allocate some more)
     // NOTE: We need to find space for at least the LFN + SFN (or just the SFN if LFNs not supported).
-    if (!fatfs_find_free_dir_offset(fs, dirCluster, entryCount + 1, &dirSector, &dirOffset))
+    if (!fatfs_find_free_dir_offset(fs, dirCluster, entryCount + 1, &dirSector, &dirOffset, 1))
         return 0;
 
     // Generate checksum of short filename
@@ -343,7 +385,11 @@ int fatfs_add_file_entry(struct fatfs *fs, uint32 dirCluster, char *filename, ch
                         memcpy(&fs->currentsector.sector[recordoffset], &shortEntry, sizeof(shortEntry));
 
                         // Writeback
-                        return fs->disk_io.write_media(fs->currentsector.address, fs->currentsector.sector, 1);
+                        if (fs->disk_io.write_media(fs->currentsector.address, fs->currentsector.sector, 1))
+                            return 1;
+                        // FIO-S1.3-A: the modified buffer is not on disk; drop it
+                        fs->currentsector.address = FAT32_INVALID_CLUSTER;
+                        return 0;
                     }
 #if FATFS_INC_LFN_SUPPORT
                     else
@@ -362,7 +408,11 @@ int fatfs_add_file_entry(struct fatfs *fs, uint32 dirCluster, char *filename, ch
             if (dirtySector)
             {
                 if (!fs->disk_io.write_media(fs->currentsector.address, fs->currentsector.sector, 1))
+                {
+                    // FIO-S1.3-A: the modified buffer is not on disk; drop it
+                    fs->currentsector.address = FAT32_INVALID_CLUSTER;
                     return 0;
+                }
 
                 dirtySector = 0;
             }

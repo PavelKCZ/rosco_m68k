@@ -57,9 +57,23 @@
 //-----------------------------------------------------------------------------
 // fatfs_fat_init:
 //-----------------------------------------------------------------------------
+// FIO-S1.3-E (W21): FSInfo state of the attached volume, kept outside struct
+// fatfs (layout unchanged). 0 = not yet handled; 1 = the persisted FSInfo values
+// are unknown (0xFFFFFFFF) or FSInfo does not apply / is not valid.
+static struct fatfs * _fatfs_fsinfo_fs = 0;
+static int            _fatfs_fsinfo_done = 0;
+
 void fatfs_fat_init(struct fatfs *fs)
 {
     int i;
+
+    // FIO-S1.3-E (W21): a (re)initialised volume has not been handled yet
+    _fatfs_fsinfo_fs = fs;
+    _fatfs_fsinfo_done = 0;
+
+    // FIO-S1.3-B: a (re)initialised or reformatted volume has no recorded
+    // cluster range until fatfs_init validates it
+    fatfs_clear_cluster_limit(fs);
 
     // FAT buffer chain head
     fs->fat_buffer_head = NULL;
@@ -91,6 +105,12 @@ static int fatfs_fat_writeback(struct fatfs *fs, struct fat_buffer *pcur)
             {
                 uint32 sectors = FAT_BUFFER_SECTORS;
                 uint32 offset = pcur->address - fs->fat_begin_lba;
+                uint32 copies = fs->num_of_fats ? fs->num_of_fats : 1;
+                uint32 k;
+
+                // FIO-S1.3-B: only FAT windows are ever dirty; refuse anything else
+                if (pcur->address < fs->fat_begin_lba || offset >= fs->fat_sectors)
+                    return 0;
 
                 // Limit to sectors used for the FAT
                 if ((offset + FAT_BUFFER_SECTORS) <= fs->fat_sectors)
@@ -98,8 +118,12 @@ static int fatfs_fat_writeback(struct fatfs *fs, struct fat_buffer *pcur)
                 else
                     sectors = fs->fat_sectors - offset;
 
-                if (!fs->disk_io.write_media(pcur->address, pcur->sector, sectors))
-                    return 0;
+                // FIO-S1.3-B: write the window to every FAT copy the library
+                // maintains (all copies when mirrored, the active one otherwise).
+                // On failure the window stays dirty; a retry rewrites all copies.
+                for (k = 0; k < copies; k++)
+                    if (!fs->disk_io.write_media(pcur->address + k * fs->fat_sectors, pcur->sector, sectors))
+                        return 0;
             }
 
             pcur->dirty = 0;
@@ -117,6 +141,23 @@ static struct fat_buffer *fatfs_fat_read_sector(struct fatfs *fs, uint32 sector)
 {
     struct fat_buffer *last = NULL;
     struct fat_buffer *pcur = fs->fat_buffer_head;
+    uint32 start = sector;
+    uint32 count = FAT_BUFFER_SECTORS;
+
+    // FIO-S1.3-B: FAT windows are aligned to FAT_BUFFER_SECTORS from the start
+    // of the (active) FAT, so two windows never overlap. The last window is
+    // limited to the FAT. The only other sector read through this cache is the
+    // FAT32 FSInfo sector (below the FAT); anything else is refused.
+    if (sector >= fs->fat_begin_lba && sector - fs->fat_begin_lba < fs->fat_sectors)
+    {
+        uint32 offset = sector - fs->fat_begin_lba;
+
+        start = fs->fat_begin_lba + (offset / FAT_BUFFER_SECTORS) * FAT_BUFFER_SECTORS;
+        if (start - fs->fat_begin_lba + FAT_BUFFER_SECTORS > fs->fat_sectors)
+            count = fs->fat_sectors - (start - fs->fat_begin_lba);
+    }
+    else if (!(fs->fat_type == FAT_TYPE_32 && sector == fs->lba_begin + fs->fs_info_sector))
+        return NULL;
 
     // Itterate through sector buffer list
     while (pcur)
@@ -159,18 +200,18 @@ static struct fat_buffer *fatfs_fat_read_sector(struct fatfs *fs, uint32 sector)
         if (!fatfs_fat_writeback(fs, pcur))
             return 0;
 
-    // Address is now new sector
-    pcur->address = sector;
+    // Address is now new sector (FIO-S1.3-B: the aligned window start)
+    pcur->address = start;
 
     // Read next sector
-    if (!fs->disk_io.read_media(pcur->address, pcur->sector, FAT_BUFFER_SECTORS))
+    if (!fs->disk_io.read_media(pcur->address, pcur->sector, count))
     {
         // Read failed, invalidate buffer address
         pcur->address = FAT32_INVALID_CLUSTER;
         return NULL;
     }
 
-    pcur->ptr = pcur->sector;
+    pcur->ptr = (uint8 *)(pcur->sector + ((sector - start) * FAT_SECTOR_SIZE));
     return pcur;
 }
 //-----------------------------------------------------------------------------
@@ -195,6 +236,34 @@ int fatfs_fat_purge(struct fatfs *fs)
 }
 
 //-----------------------------------------------------------------------------
+// FIO-S1.3-B: fatfs_fat_dirty: 1 if any FAT window holds unwritten changes
+//-----------------------------------------------------------------------------
+int fatfs_fat_dirty(struct fatfs *fs)
+{
+    int i;
+
+    for (i=0;i<FAT_BUFFERS;i++)
+        if (fs->fat_buffers[i].dirty)
+            return 1;
+
+    return 0;
+}
+//-----------------------------------------------------------------------------
+// FIO-S1.3-B: fatfs_fat_discard: drop all FAT windows, including unwritten
+// changes (used only when the caller explicitly abandons the volume)
+//-----------------------------------------------------------------------------
+void fatfs_fat_discard(struct fatfs *fs)
+{
+    int i;
+
+    for (i=0;i<FAT_BUFFERS;i++)
+    {
+        fs->fat_buffers[i].address = FAT32_INVALID_CLUSTER;
+        fs->fat_buffers[i].dirty = 0;
+    }
+}
+
+//-----------------------------------------------------------------------------
 //                        General FAT Table Operations
 //-----------------------------------------------------------------------------
 
@@ -211,6 +280,10 @@ uint32 fatfs_find_next_cluster(struct fatfs *fs, uint32 current_cluster)
     // Why is '..' labelled with cluster 0 when it should be 2 ??
     if (current_cluster == 0)
         current_cluster = 2;
+
+    // FIO-S1.3-B: no FAT entry exists for an invalid cluster number
+    if (current_cluster < 2 || current_cluster > fatfs_max_cluster(fs))
+        return (FAT32_LAST_CLUSTER);
 
     // Find which sector of FAT table to read
     if (fs->fat_type == FAT_TYPE_16)
@@ -257,42 +330,95 @@ uint32 fatfs_find_next_cluster(struct fatfs *fs, uint32 current_cluster)
 //-----------------------------------------------------------------------------
 // fatfs_set_fs_info_next_free_cluster: Write the next free cluster to the FSINFO table
 //-----------------------------------------------------------------------------
+// FIO-S1.3-E (W21): the hint is kept in memory only; the persisted FSInfo
+// values are invalidated instead (fatfs_fsinfo_invalidate)
 void fatfs_set_fs_info_next_free_cluster(struct fatfs *fs, uint32 newValue)
 {
-    if (fs->fat_type == FAT_TYPE_16)
-        ;
-    else
+    fs->next_free_cluster = newValue;
+}
+//-----------------------------------------------------------------------------
+// FIO-S1.3-E (W21): fatfs_fsinfo_invalidate: before the first FAT change of an
+// attached FAT32 volume, set FSI_Free_Count and FSI_Nxt_Free of a valid FSInfo
+// sector to 0xFFFFFFFF ("unknown") and write it, so that the medium never holds
+// a stale count or hint once FAT changes start to reach it. Nothing is written
+// if FSInfo does not apply (FAT16, no write access), is not valid (location
+// outside the reserved area, wrong signatures) or already holds unknown
+// values. The sector is read and written directly (not through the FAT window
+// cache) and only bytes 488..495 change. Returns 0 on a media failure (the
+// caller's FAT change is then refused and can be retried).
+//-----------------------------------------------------------------------------
+int fatfs_fsinfo_invalidate(struct fatfs *fs)
+{
+    uint8 sector[FAT_SECTOR_SIZE];
+    uint32 lba;
+
+    if (_fatfs_fsinfo_fs == fs && _fatfs_fsinfo_done)
+        return 1;
+
+    _fatfs_fsinfo_fs = fs;
+
+    if (fs->fat_type != FAT_TYPE_32 || !fs->disk_io.write_media || !fs->disk_io.read_media)
     {
-        // Load sector to change it
-        struct fat_buffer *pbuf = fatfs_fat_read_sector(fs, fs->lba_begin+fs->fs_info_sector);
-        if (!pbuf)
-            return ;
-
-        // Change
-        FAT32_SET_32BIT_WORD(pbuf, 492, newValue);
-        fs->next_free_cluster = newValue;
-
-        // Write back FSINFO sector to disk
-        if (fs->disk_io.write_media)
-            fs->disk_io.write_media(pbuf->address, pbuf->sector, 1);
-
-        // Invalidate cache entry
-        pbuf->address = FAT32_INVALID_CLUSTER;
-        pbuf->dirty = 0;
+        _fatfs_fsinfo_done = 1;
+        return 1;
     }
+
+    // FSInfo must lie in the reserved area, before the (active) FAT
+    lba = fs->lba_begin + fs->fs_info_sector;
+    if (fs->fs_info_sector < 1 || fs->fs_info_sector == 0xFFFF || lba >= fs->fat_begin_lba)
+    {
+        _fatfs_fsinfo_done = 1;
+        return 1;
+    }
+
+    if (!fs->disk_io.read_media(lba, sector, 1))
+        return 0;
+
+    if (GET_32BIT_WORD(sector, 0) != 0x41615252 || GET_32BIT_WORD(sector, 484) != 0x61417272 ||
+        GET_32BIT_WORD(sector, 508) != 0xAA550000)
+    {
+        _fatfs_fsinfo_done = 1;
+        return 1;
+    }
+
+    if (GET_32BIT_WORD(sector, 488) == 0xFFFFFFFF && GET_32BIT_WORD(sector, 492) == 0xFFFFFFFF)
+    {
+        _fatfs_fsinfo_done = 1;
+        return 1;
+    }
+
+    SET_32BIT_WORD(sector, 488, 0xFFFFFFFF);
+    SET_32BIT_WORD(sector, 492, 0xFFFFFFFF);
+
+    if (!fs->disk_io.write_media(lba, sector, 1))
+        return 0;
+
+    _fatfs_fsinfo_done = 1;
+    return 1;
 }
 //-----------------------------------------------------------------------------
 // fatfs_find_blank_cluster: Find a free cluster entry by reading the FAT
 //-----------------------------------------------------------------------------
 #if FATFS_INC_WRITE_SUPPORT
+// FIO-S1.3-B: searches only the valid cluster range 2 .. fatfs_max_cluster()
+// (never reserved entries or FAT padding), from start_cluster to the end and
+// then from 2 up to start_cluster (the hint is only a hint). Returns 0 when
+// no free cluster exists, or on a FAT read failure (the caller tells the two
+// apart with the I/O error count).
 int fatfs_find_blank_cluster(struct fatfs *fs, uint32 start_cluster, uint32 *free_cluster)
 {
     uint32 fat_sector_offset, position;
     uint32 nextcluster;
-    uint32 current_cluster = start_cluster;
+    uint32 max = fatfs_max_cluster(fs);
+    uint32 first = (start_cluster < 2 || start_cluster > max) ? 2 : start_cluster;
+    uint32 current_cluster = first;
+    uint32 scanned;
     struct fat_buffer *pbuf;
 
-    do
+    if (max < 2)
+        return 0;
+
+    for (scanned = 0; scanned <= max - 2; scanned++)
     {
         // Find which sector of FAT table to read
         if (fs->fat_type == FAT_TYPE_16)
@@ -300,45 +426,44 @@ int fatfs_find_blank_cluster(struct fatfs *fs, uint32 start_cluster, uint32 *fre
         else
             fat_sector_offset = current_cluster / 128;
 
-        if ( fat_sector_offset < fs->fat_sectors)
+        // Read FAT sector into buffer
+        pbuf = fatfs_fat_read_sector(fs, fs->fat_begin_lba+fat_sector_offset);
+        if (!pbuf)
+            return 0;
+
+        if (fs->fat_type == FAT_TYPE_16)
         {
-            // Read FAT sector into buffer
-            pbuf = fatfs_fat_read_sector(fs, fs->fat_begin_lba+fat_sector_offset);
-            if (!pbuf)
-                return 0;
+            // Find 32 bit entry of current sector relating to cluster number
+            position = (current_cluster - (fat_sector_offset * 256)) * 2;
 
-            if (fs->fat_type == FAT_TYPE_16)
-            {
-                // Find 32 bit entry of current sector relating to cluster number
-                position = (current_cluster - (fat_sector_offset * 256)) * 2;
-
-                // Read Next Clusters value from Sector Buffer
-                nextcluster = FAT16_GET_16BIT_WORD(pbuf, (uint16)position);
-            }
-            else
-            {
-                // Find 32 bit entry of current sector relating to cluster number
-                position = (current_cluster - (fat_sector_offset * 128)) * 4;
-
-                // Read Next Clusters value from Sector Buffer
-                nextcluster = FAT32_GET_32BIT_WORD(pbuf, (uint16)position);
-
-                // Mask out MS 4 bits (its 28bit addressing)
-                nextcluster = nextcluster & 0x0FFFFFFF;
-            }
-
-            if (nextcluster !=0 )
-                current_cluster++;
+            // Read Next Clusters value from Sector Buffer
+            nextcluster = FAT16_GET_16BIT_WORD(pbuf, (uint16)position);
         }
         else
-            // Otherwise, run out of FAT sectors to check...
-            return 0;
-    }
-    while (nextcluster != 0x0);
+        {
+            // Find 32 bit entry of current sector relating to cluster number
+            position = (current_cluster - (fat_sector_offset * 128)) * 4;
 
-    // Found blank entry
-    *free_cluster = current_cluster;
-    return 1;
+            // Read Next Clusters value from Sector Buffer
+            nextcluster = FAT32_GET_32BIT_WORD(pbuf, (uint16)position);
+
+            // Mask out MS 4 bits (its 28bit addressing)
+            nextcluster = nextcluster & 0x0FFFFFFF;
+        }
+
+        if (nextcluster == 0x0)
+        {
+            // Found blank entry
+            *free_cluster = current_cluster;
+            return 1;
+        }
+
+        // Next cluster, wrapping from the last valid cluster to 2
+        current_cluster = (current_cluster >= max) ? 2 : current_cluster + 1;
+    }
+
+    // No free cluster in the valid range
+    return 0;
 }
 #endif
 //-----------------------------------------------------------------------------
@@ -350,6 +475,14 @@ int fatfs_fat_set_cluster(struct fatfs *fs, uint32 cluster, uint32 next_cluster)
 {
     struct fat_buffer *pbuf;
     uint32 fat_sector_offset, position;
+
+    // FIO-S1.3-B: never write the reserved entries 0/1 or beyond the last cluster
+    if (cluster < 2 || cluster > fatfs_max_cluster(fs))
+        return 0;
+
+    // FIO-S1.3-E (W21): FSInfo is invalidated before the first FAT change
+    if (!fatfs_fsinfo_invalidate(fs))
+        return 0;
 
     // Find which sector of FAT table to read
     if (fs->fat_type == FAT_TYPE_16)
@@ -394,13 +527,20 @@ int fatfs_free_cluster_chain(struct fatfs *fs, uint32 start_cluster)
     // Loop until end of chain
     while ( (next_cluster != FAT32_LAST_CLUSTER) && (next_cluster != 0x00000000) )
     {
+        uint32 io = fatfs_io_error_count();
+
         last_cluster = next_cluster;
 
         // Find next link
         next_cluster = fatfs_find_next_cluster(fs, next_cluster);
 
+        // FIO-S1.3-A: a FAT read failure is not the end of the chain
+        if (fatfs_io_error_count() != io)
+            return 0;
+
         // Clear last link
-        fatfs_fat_set_cluster(fs, last_cluster, 0x00000000);
+        if (!fatfs_fat_set_cluster(fs, last_cluster, 0x00000000))
+            return 0;
     }
 
     return 1;
@@ -411,6 +551,25 @@ int fatfs_free_cluster_chain(struct fatfs *fs, uint32 start_cluster)
 // to the current tail.
 //-----------------------------------------------------------------------------
 #if FATFS_INC_WRITE_SUPPORT
+//-----------------------------------------------------------------------------
+// fatfs_fat_persist_before_link: FIO-S1.3-C. Called after the end-of-chain
+// mark of cluster 'to' was set in the cache and before the link from->to is
+// set. If the two FAT entries are in different FAT sectors, the cached FAT is
+// written back first, so the medium can never hold the link without the mark
+// (a chain pointing to a free entry), whatever the order or completeness of
+// later sector writes. Entries in the same sector are written by one sector
+// write. Returns 0 if the write-back failed (the link must not be made).
+//-----------------------------------------------------------------------------
+int fatfs_fat_persist_before_link(struct fatfs *fs, uint32 from, uint32 to)
+{
+    uint32 per_sector = (fs->fat_type == FAT_TYPE_16) ? 256 : 128;
+
+    if ((from / per_sector) == (to / per_sector))
+        return 1;
+
+    return fatfs_fat_purge(fs);
+}
+//-----------------------------------------------------------------------------
 int fatfs_fat_add_cluster_to_chain(struct fatfs *fs, uint32 start_cluster, uint32 newEntry)
 {
     uint32 last_cluster = FAT32_LAST_CLUSTER;
@@ -422,19 +581,37 @@ int fatfs_fat_add_cluster_to_chain(struct fatfs *fs, uint32 start_cluster, uint3
     // Loop until end of chain
     while ( next_cluster != FAT32_LAST_CLUSTER )
     {
+        uint32 io = fatfs_io_error_count();
+
         last_cluster = next_cluster;
 
         // Find next link
         next_cluster = fatfs_find_next_cluster(fs, next_cluster);
         if (!next_cluster)
             return 0;
+
+        // FIO-S1.3-A: never link at a point found through a failed FAT read
+        if (fatfs_io_error_count() != io)
+            return 0;
     }
 
-    // Add link in for new cluster
-    fatfs_fat_set_cluster(fs, last_cluster, newEntry);
+    // FIO-S1.3-C: mark the new cluster as end of chain first, then link it, so
+    // the chain never points to an entry that is still free; undo the mark if
+    // the link cannot be set (the cluster stays unreferenced otherwise)
+    if (!fatfs_fat_set_cluster(fs, newEntry, FAT32_LAST_CLUSTER))
+        return 0;
 
-    // Mark new cluster as end of chain
-    fatfs_fat_set_cluster(fs, newEntry, FAT32_LAST_CLUSTER);
+    // Add link in for new cluster (the mark reaches the medium first)
+    if (!fatfs_fat_persist_before_link(fs, last_cluster, newEntry) ||
+        !fatfs_fat_set_cluster(fs, last_cluster, newEntry))
+    {
+        // FIO-S1.3-D: a failed undo is reported (fl_last_rollback_error); the
+        // cluster then stays marked end-of-chain and unreferenced (lost)
+        uint32 cio = fatfs_io_error_count();
+        if (!fatfs_fat_set_cluster(fs, newEntry, 0x00000000))
+            fatfs_cleanup_failure_note(cio);
+        return 0;
+    }
 
     return 1;
 }
