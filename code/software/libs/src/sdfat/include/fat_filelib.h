@@ -85,7 +85,8 @@ typedef struct sFL_FILE
 #define FL_ERR_EXISTS           2   // create: the name already exists
 #define FL_ERR_ARG              3   // invalid argument or path
 #define FL_ERR_BUSY             4   // the file is already open; or (fl_attach_media) files are
-                                    // open / FAT changes are unwritten (FIO-S1.3-B)
+                                    // open / FAT changes are unwritten (FIO-S1.3-B); or
+                                    // (fl_fcreate, fl_lookup) FAT changes are unwritten
 #define FL_ERR_NO_HANDLE        5   // no free file handle
 #define FL_ERR_NOT_FILE         6   // the entry exists but is not a regular file
 #define FL_ERR_ACCESS           7   // not permitted by the mount or open mode
@@ -95,7 +96,18 @@ typedef struct sFL_FILE
 #define FL_ERR_WRITE            11  // media write failure
 #define FL_ERR_NO_SPACE         12  // no free cluster could be allocated
 #define FL_ERR_DIR_FULL         13  // no directory entry space
-#define FL_ERR_CHAIN            14  // the cluster chain ends before the file size
+#define FL_ERR_CHAIN            14  // the cluster chain ends before the file size;
+                                    // FIO-SAVE-L1: also a corrupt directory chain
+                                    // (free/reserved/bad/out-of-range link, cycle,
+                                    // more than 65536 directory slots)
+// FIO-SAVE-L1 additions
+#define FL_ERR_AMBIGUOUS        15  // more than one directory entry matches the name,
+                                    // or the matched short name is not unique
+#define FL_ERR_NAME             16  // the name cannot be created (invalid, or no
+                                    // unique short name ~1..~999 is available)
+#define FL_ERR_NOT_DIR          17  // a path component that must be a directory is a file
+#define FL_ERR_FSINFO           18  // FAT change refused: FSInfo unavailable or failed
+                                    // its runtime revalidation
 
 //-----------------------------------------------------------------------------
 // Prototypes
@@ -140,6 +152,65 @@ int                 fl_createdirectory(const char *path);
 int                 fl_is_dir(const char *path);
 
 int                 fl_format(uint32 volume_sectors, const char *name);
+
+//-----------------------------------------------------------------------------
+// FIO-SAVE-L1: exclusive create, lookup and geometry
+//-----------------------------------------------------------------------------
+// Lookup policies (R25). STRICT: exact names; every component must be 1..255
+// printable ASCII characters without " * / : < > ? \ |, not "." or "..", not
+// ending in a space or a dot (FL_ERR_ARG otherwise). LEGACY_READ: STRICT
+// matching plus a read-only compatibility rule: a 1-2 character extension
+// right-padded with spaces to 3 characters matches a short name.
+//
+// Comparison model (FIO-SAVE-L1-B-R1 RV03): names are compared ASCII
+// case-insensitively with an entry's ASCII long name or its printable short
+// name. Non-ASCII long names are never matched through their low bytes; there
+// is no Unicode support. Foreign long names whose non-ASCII characters are all
+// in {U+0130, U+0131, U+017F, U+212A} ("fold-equivalent": i, i, s, k) are
+// treated conservatively by mutations: fl_fopen with any write intent,
+// fl_remove, fl_createdirectory and fl_fcreate refuse with FL_ERR_AMBIGUOUS
+// when such a name equals the requested name or a parent component (no
+// write); creating such a name is refused (FL_ERR_EXISTS). Reads (fl_fopen
+// "r", fl_lookup, fl_opendir) ignore them. An entry stays reachable for
+// mutation through its own short name when that alias is unambiguous.
+#define FL_LOOKUP_STRICT        0
+#define FL_LOOKUP_LEGACY_READ   1
+
+// Lookup result kinds
+#define FL_LOOKUP_NONE          0   // the parent directory exists; the name does not
+#define FL_LOOKUP_FILE          1
+#define FL_LOOKUP_DIR           2
+
+struct fl_lookup_result
+{
+    int     kind;
+    uint32  start_cluster;
+    uint32  size;
+    uint8   attr;
+    uint8   sfn[11];
+    uint8   legacy_match;       // the final component matched only by the padded rule
+    uint8   legacy_parent;      // a parent component matched only by the padded rule
+};
+
+// Exclusive create (R12/R33): a new empty regular file and a write handle.
+// Never opens, truncates or appends to an existing entry (no fallback).
+// Refused WITHOUT any media write: FL_ERR_NOT_MOUNTED, FL_ERR_ACCESS,
+// FL_ERR_ARG, FL_ERR_BUSY (also: unwritten FAT changes are pending),
+// FL_ERR_NO_HANDLE, FL_ERR_NOT_FOUND, FL_ERR_NOT_DIR, FL_ERR_NAME, FL_ERR_EXISTS
+// (any attributes), FL_ERR_AMBIGUOUS, FL_ERR_READ, FL_ERR_CHAIN,
+// FL_ERR_DIR_FULL, FL_ERR_NO_SPACE (directory cannot grow). Later failures
+// (FL_ERR_WRITE, ...) follow the S1.3 contracts and may leave metadata changes.
+// Assumes serialized access (one thread, no interrupt use, medium unchanged).
+void*               fl_fcreate(const char *path);
+// Lookup without a handle and without any write (0 = result valid, -1 = error
+// with fl_last_error(): FL_ERR_NOT_FOUND (parent missing), FL_ERR_NOT_DIR,
+// FL_ERR_AMBIGUOUS, FL_ERR_READ, FL_ERR_CHAIN, FL_ERR_ARG, FL_ERR_NOT_MOUNTED,
+// FL_ERR_BUSY: unwritten FAT changes are pending (FIO-SAVE-L1-B-R1 RV01; a
+// traversal could otherwise write them back). Never writes, never flushes.
+int                 fl_lookup(const char *path, int policy, struct fl_lookup_result *out);
+// Copy of the geometry of the attached volume (struct fl_geometry in
+// fat_access.h). 0, or -1 with FL_ERR_ARG / FL_ERR_NOT_MOUNTED. No I/O.
+int                 fl_get_geometry(struct fl_geometry *out);
 
 // Test hooks
 #ifdef FATFS_INC_TEST_HOOKS

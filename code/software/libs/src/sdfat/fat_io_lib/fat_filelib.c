@@ -55,6 +55,7 @@ static struct fat_list    _free_file_list;
 // FIO-S1.3-A: error state (see ERROR_CONTRACT.md)
 //-----------------------------------------------------------------------------
 static int                _fl_last_error = FL_OK;
+static uint32             _fl_attach_generation = 0;   // FIO-SAVE-L1 (R27)
 static fn_diskio_read     _user_read_media;
 static fn_diskio_write    _user_write_media;
 
@@ -132,6 +133,7 @@ static int                 _close_file(FL_FILE *file);
 static int                 _commit_file(FL_FILE *file, int *perr);
 #if FATFS_INC_WRITE_SUPPORT
 static int                 _truncate_to_zero(FL_FILE *file);
+static int                 _fl_prepare_name(uint32 parent, const char *name, char *sfn_out);
 #endif
 
 //-----------------------------------------------------------------------------
@@ -217,13 +219,16 @@ static void _free_file(FL_FILE* file)
 // _open_directory: Cycle through path string to find the start cluster
 // address of the highest subdir.
 //-----------------------------------------------------------------------------
-static int _open_directory(char *path, uint32 *pathCluster)
+static int _open_directory(char *path, uint32 *pathCluster, int policy, int *legacy_parent)
 {
     int levels;
     int sublevel;
-    char currentfolder[FATFS_MAX_LONG_FILENAME];
+    static char currentfolder[FATFS_MAX_LONG_FILENAME];
     struct fat_dir_entry sfEntry;
     uint32 startcluster;
+
+    if (legacy_parent)
+        *legacy_parent = 0;
 
     // Set starting cluster to root cluster
     startcluster = fatfs_get_root_cluster(&_fs);
@@ -234,31 +239,55 @@ static int _open_directory(char *path, uint32 *pathCluster)
     // Cycle through each level and get the start sector
     for (sublevel=0;sublevel<(levels+1);sublevel++)
     {
-        uint32 io;
+        int legacy = 0, err = 0, r;
 
+        // FIO-SAVE-L1 (D10): an over-long component is an error, never truncated
         if (fatfs_get_substring(path, sublevel, currentfolder, sizeof(currentfolder)) == -1)
         {
             FL_SET_ERROR(FL_ERR_ARG);
             return 0;
         }
 
-        // Find clusteraddress for folder (currentfolder)
-        io = fatfs_io_error_count();
-        if (fatfs_get_file_entry(&_fs, startcluster, currentfolder,&sfEntry))
+        // FIO-SAVE-L1 (R25): STRICT syntax for STRICT and MUTATE components;
+        // LEGACY_READ keeps only the padded compatibility form beyond STRICT
+        if (policy == FATFS_LOOKUP_LEGACY_READ ? !fatfs_component_valid_legacy(currentfolder)
+                                               : !fatfs_component_valid(currentfolder))
         {
-            // Check entry is folder
-            if (fatfs_entry_is_dir(&sfEntry))
-                startcluster = ((FAT_HTONS((uint32)sfEntry.FstClusHI))<<16) + FAT_HTONS(sfEntry.FstClusLO);
-            else
-            {
-                FL_SET_ERROR(FL_ERR_NOT_FOUND);
-                return 0;
-            }
+            FL_SET_ERROR(FL_ERR_ARG);
+            return 0;
         }
-        else
+
+        // Find clusteraddress for folder (currentfolder): complete-directory lookup
+        r = fatfs_lookup_entry(&_fs, startcluster, currentfolder, policy, &sfEntry, &legacy, &err);
+        if (r < 0)
         {
-            // FIO-S1.3-A: a read failure is not "not found"
-            FL_SET_ERROR(_fl_error_since(io, FL_ERR_NOT_FOUND));
+            // FIO-S1.3-A / FIO-SAVE-L1: read, chain and ambiguity errors are not "not found"
+            FL_SET_ERROR(err);
+            return 0;
+        }
+        if (r == 0)
+        {
+            FL_SET_ERROR(FL_ERR_NOT_FOUND);
+            return 0;
+        }
+
+        // Check entry is folder
+        if (!fatfs_entry_is_dir(&sfEntry))
+        {
+            // FIO-SAVE-L1: a file used as a directory component
+            FL_SET_ERROR(FL_ERR_NOT_DIR);
+            return 0;
+        }
+
+        if (legacy && legacy_parent)
+            *legacy_parent = 1;
+        startcluster = ((FAT_HTONS((uint32)sfEntry.FstClusHI))<<16) + FAT_HTONS(sfEntry.FstClusLO);
+
+        // FIO-SAVE-L1 (R31): a subdirectory never starts at cluster 0 or 1
+        // (0 would silently alias the FAT16 fixed root)
+        if (startcluster < 2)
+        {
+            FL_SET_ERROR(FL_ERR_CHAIN);
             return 0;
         }
     }
@@ -273,9 +302,6 @@ static int _open_directory(char *path, uint32 *pathCluster)
 static int _create_directory(char *path)
 {
     FL_FILE* file;
-    struct fat_dir_entry sfEntry;
-    char shortFilename[FAT_SFN_SIZE_FULL];
-    int tailNum = 0;
     int i;
     int err;
     uint32 io;
@@ -320,27 +346,23 @@ static int _create_directory(char *path)
         file->parentcluster = fatfs_get_root_cluster(&_fs);
     else
     {
-        // Find parent directory start cluster (sets the error code)
-        if (!_open_directory(file->path, &file->parentcluster))
+        // Find parent directory start cluster (sets the error code);
+        // FIO-SAVE-L1-B-R1 (RV03): components resolved for a mutation
+        if (!_open_directory(file->path, &file->parentcluster, FATFS_LOOKUP_MUTATE, NULL))
         {
             _free_file(file);
             return 0;
         }
     }
 
-    // Check if same filename exists in directory
-    io = fatfs_io_error_count();
-    if (fatfs_get_file_entry(&_fs, file->parentcluster, file->filename,&sfEntry) == 1)
+    // FIO-SAVE-L1 (R25/D-dir): STRICT name, existence and short-name selection
+    // BEFORE any cluster is allocated or written
+    if (!fatfs_component_valid(file->filename) ||
+        !_fl_prepare_name(file->parentcluster, file->filename, (char *)file->shortfilename))
     {
+        err = fatfs_component_valid(file->filename) ? _fl_last_error : FL_ERR_ARG;
         _free_file(file);
-        FL_SET_ERROR(FL_ERR_EXISTS);
-        return 0;
-    }
-    // FIO-S1.3-A: a failed lookup is not "does not exist"
-    if (fatfs_io_error_count() != io)
-    {
-        _free_file(file);
-        FL_SET_ERROR(fatfs_io_error_last());
+        FL_SET_ERROR(err);
         return 0;
     }
 
@@ -350,7 +372,7 @@ static int _create_directory(char *path)
     if (!fatfs_dir_entry_space(&_fs, file->parentcluster, (char*)file->filename))
     {
         _free_file(file);
-        FL_SET_ERROR(_fl_error_since(io, FL_ERR_DIR_FULL));
+        FL_SET_ERROR(_fl_error_since(io, fatfs_dir_space_reason()));
         return 0;
     }
 
@@ -377,69 +399,7 @@ static int _create_directory(char *path)
         }
     }
 
-#if FATFS_INC_LFN_SUPPORT
-
-    // Generate a short filename & tail
-    tailNum = 0;
-    do
-    {
-        // Create a standard short filename (without tail)
-        fatfs_lfn_create_sfn(shortFilename, file->filename);
-
-        // If second hit or more, generate a ~n tail
-        if (tailNum != 0)
-            fatfs_lfn_generate_tail((char*)file->shortfilename, shortFilename, tailNum);
-        // Try with no tail if first entry
-        else
-            memcpy(file->shortfilename, shortFilename, FAT_SFN_SIZE_FULL);
-
-        // Check if entry exists already or not
-        io = fatfs_io_error_count();
-        if (fatfs_sfn_exists(&_fs, file->parentcluster, (char*)file->shortfilename) == 0)
-        {
-            // FIO-S1.3-A: a failed scan is not "free name"
-            if (fatfs_io_error_count() != io)
-            {
-                err = fatfs_io_error_last();
-                goto fail_free_chain;
-            }
-            break;
-        }
-
-        tailNum++;
-    }
-    while (tailNum < 9999);
-
-    // We reached the max number of duplicate short file names (unlikely!)
-    if (tailNum == 9999)
-    {
-        err = FL_ERR_EXISTS;
-        goto fail_free_chain;
-    }
-#else
-    // Create a standard short filename (without tail)
-    if (!fatfs_lfn_create_sfn(shortFilename, file->filename))
-    {
-        err = FL_ERR_ARG;
-        goto fail_free_chain;
-    }
-
-    // Copy to SFN space
-    memcpy(file->shortfilename, shortFilename, FAT_SFN_SIZE_FULL);
-
-    // Check if entry exists already
-    io = fatfs_io_error_count();
-    if (fatfs_sfn_exists(&_fs, file->parentcluster, (char*)file->shortfilename))
-    {
-        err = FL_ERR_EXISTS;
-        goto fail_free_chain;
-    }
-    if (fatfs_io_error_count() != io)
-    {
-        err = fatfs_io_error_last();
-        goto fail_free_chain;
-    }
-#endif
+    // FIO-SAVE-L1: the short name was chosen by _fl_prepare_name above
 
     // FIO-S1.3-C (W18): the directory cluster must be in the FAT on the medium
     // before an entry references it
@@ -505,11 +465,16 @@ fail_free_chain:
 //-----------------------------------------------------------------------------
 // _open_file: Open a file for reading
 //-----------------------------------------------------------------------------
-static FL_FILE* _open_file(const char *path)
+// FIO-SAVE-L1 (R26): attributes of the entry opened by the last _open_file
+static uint8 _fl_open_attr = 0;
+
+static FL_FILE* _open_file(const char *path, int policy)
 {
     FL_FILE* file;
     struct fat_dir_entry sfEntry;
-    uint32 io;
+    int legacy = 0, err = 0, r;
+
+    _fl_open_attr = 0;
 
     // Allocate a new file handle
     file = _allocate_file();
@@ -531,6 +496,15 @@ static FL_FILE* _open_file(const char *path)
         return NULL;
     }
 
+    // FIO-SAVE-L1 (R25): final component syntax per policy
+    if (policy == FATFS_LOOKUP_LEGACY_READ ? !fatfs_component_valid_legacy(file->filename)
+                                           : !fatfs_component_valid(file->filename))
+    {
+        _free_file(file);
+        FL_SET_ERROR(FL_ERR_ARG);
+        return NULL;
+    }
+
     // Check if file already open
     if (_check_file_open(file))
     {
@@ -545,16 +519,16 @@ static FL_FILE* _open_file(const char *path)
     else
     {
         // Find parent directory start cluster (sets the error code)
-        if (!_open_directory(file->path, &file->parentcluster))
+        if (!_open_directory(file->path, &file->parentcluster, policy, NULL))
         {
             _free_file(file);
             return NULL;
         }
     }
 
-    // Using dir cluster address search for filename
-    io = fatfs_io_error_count();
-    if (fatfs_get_file_entry(&_fs, file->parentcluster, file->filename,&sfEntry))
+    // Using dir cluster address search for filename (complete directory)
+    r = fatfs_lookup_entry(&_fs, file->parentcluster, file->filename, policy, &sfEntry, &legacy, &err);
+    if (r == 1)
     {
         // Make sure entry is file not dir!
         if (fatfs_entry_is_file(&sfEntry))
@@ -569,6 +543,8 @@ static FL_FILE* _open_file(const char *path)
                 FL_SET_ERROR(FL_ERR_BUSY);
                 return NULL;
             }
+
+            _fl_open_attr = sfEntry.Attr;
 
             file->filelength = FAT_HTONL(sfEntry.FileSize);
             file->bytenum = 0;
@@ -589,23 +565,105 @@ static FL_FILE* _open_file(const char *path)
         }
         FL_SET_ERROR(FL_ERR_NOT_FILE);
     }
+    else if (r == 0)
+        FL_SET_ERROR(FL_ERR_NOT_FOUND);
     else
-        // FIO-S1.3-A: a read failure is not "not found"
-        FL_SET_ERROR(_fl_error_since(io, FL_ERR_NOT_FOUND));
+        // FIO-S1.3-A / FIO-SAVE-L1: read, chain and ambiguity errors are not "not found"
+        FL_SET_ERROR(err);
 
     _free_file(file);
     return NULL;
 }
 //-----------------------------------------------------------------------------
+// FIO-SAVE-L1 (R13/R30): _fl_prepare_name: validate a new name and choose its
+// short name. Reads only (no FAT change, no write). Returns 1 with sfn_out, or
+// 0 with the error set: FL_ERR_NAME, FL_ERR_EXISTS, FL_ERR_AMBIGUOUS,
+// FL_ERR_READ, FL_ERR_CHAIN.
+//-----------------------------------------------------------------------------
+#if FATFS_INC_WRITE_SUPPORT
+static uint8 _fl_tail_used[FATFS_SFN_TAIL_MAX + 1];
+
+static int _fl_prepare_name(uint32 parent, const char *name, char *sfn_out)
+{
+    struct fat_dir_entry e;
+    char basis[FAT_SFN_SIZE_FULL];
+    int legacy = 0, err = 0, lossy = 0, used = 0, r;
+    uint32 n;
+
+    if (!fatfs_lfn_name_valid(name))
+    {
+        FL_SET_ERROR(FL_ERR_NAME);
+        return 0;
+    }
+
+    // The requested name must not exist in any form (long name, short name,
+    // any attributes); a complete STRICT lookup also detects ambiguity and
+    // traversal errors
+    r = fatfs_lookup_entry(&_fs, parent, name, FATFS_LOOKUP_CREATE, &e, &legacy, &err);
+    if (r < 0)
+    {
+        // FL_ERR_AMBIGUOUS here means: the name exists more than once
+        FL_SET_ERROR(err);
+        return 0;
+    }
+    if (r == 1)
+    {
+        FL_SET_ERROR(FL_ERR_EXISTS);
+        return 0;
+    }
+
+    if (!fatfs_lfn_create_sfn_ex(basis, name, &lossy))
+    {
+        FL_SET_ERROR(FL_ERR_NAME);
+        return 0;
+    }
+
+    // One pass: is the basis occupied, and which tails are occupied
+    memset(_fl_tail_used, 0, sizeof(_fl_tail_used));
+    if (!fatfs_sfn_occupancy(&_fs, parent, basis, &used, _fl_tail_used))
+    {
+        FL_SET_ERROR(fatfs_io_error_last());
+        return 0;
+    }
+
+    if (!lossy && !used)
+    {
+        memcpy(sfn_out, basis, FAT_SFN_SIZE_FULL);
+        return 1;
+    }
+
+    for (n = 1; n <= FATFS_SFN_TAIL_MAX; n++)
+        if (!_fl_tail_used[n])
+            break;
+    if (n > FATFS_SFN_TAIL_MAX || !fatfs_lfn_generate_tail(sfn_out, basis, n))
+    {
+        FL_SET_ERROR(FL_ERR_NAME);
+        return 0;
+    }
+
+    // Confirmation pass: the candidate is free in both namespaces
+    if (!fatfs_sfn_occupancy(&_fs, parent, sfn_out, &used, NULL))
+    {
+        FL_SET_ERROR(fatfs_io_error_last());
+        return 0;
+    }
+    if (used)
+    {
+        FL_SET_ERROR(FL_ERR_NAME);
+        return 0;
+    }
+    return 1;
+}
+#endif
+//-----------------------------------------------------------------------------
 // _create_file: Create a new file
+// FIO-SAVE-L1: STRICT parent resolution, name preparation (_fl_prepare_name)
+// and a read-only directory-space preflight happen before the first write.
 //-----------------------------------------------------------------------------
 #if FATFS_INC_WRITE_SUPPORT
 static FL_FILE* _create_file(const char *filename)
 {
     FL_FILE* file;
-    struct fat_dir_entry sfEntry;
-    char shortFilename[FAT_SFN_SIZE_FULL];
-    int tailNum = 0;
     int err;
     uint32 io;
 
@@ -616,7 +674,7 @@ static FL_FILE* _create_file(const char *filename)
         return NULL;
     }
 
-    // Allocate a new file handle
+    // Allocate a new file handle (reserved before any mutation)
     file = _allocate_file();
     if (!file)
     {
@@ -636,6 +694,14 @@ static FL_FILE* _create_file(const char *filename)
         return NULL;
     }
 
+    // FIO-SAVE-L1 (R25): STRICT final component
+    if (!fatfs_component_valid(file->filename))
+    {
+        _free_file(file);
+        FL_SET_ERROR(FL_ERR_ARG);
+        return NULL;
+    }
+
     // Check if file already open
     if (_check_file_open(file))
     {
@@ -649,27 +715,22 @@ static FL_FILE* _create_file(const char *filename)
         file->parentcluster = fatfs_get_root_cluster(&_fs);
     else
     {
-        // Find parent directory start cluster (sets the error code)
-        if (!_open_directory(file->path, &file->parentcluster))
+        // Find parent directory start cluster (sets the error code);
+        // FIO-SAVE-L1-B-R1 (RV03): components resolved for a mutation
+        if (!_open_directory(file->path, &file->parentcluster, FATFS_LOOKUP_MUTATE, NULL))
         {
             _free_file(file);
             return NULL;
         }
     }
 
-    // Check if same filename exists in directory
-    io = fatfs_io_error_count();
-    if (fatfs_get_file_entry(&_fs, file->parentcluster, file->filename,&sfEntry) == 1)
+    // FIO-SAVE-L1: name validation, existence (FL_ERR_EXISTS keeps the S1.3
+    // meaning used by fl_fopen's fallback), short name selection
+    if (!_fl_prepare_name(file->parentcluster, file->filename, (char *)file->shortfilename))
     {
+        err = _fl_last_error;
         _free_file(file);
-        FL_SET_ERROR(FL_ERR_EXISTS);
-        return NULL;
-    }
-    // FIO-S1.3-A: a failed lookup must not lead to creating a duplicate entry
-    if (fatfs_io_error_count() != io)
-    {
-        _free_file(file);
-        FL_SET_ERROR(fatfs_io_error_last());
+        FL_SET_ERROR(err);
         return NULL;
     }
 
@@ -679,75 +740,23 @@ static FL_FILE* _create_file(const char *filename)
     // so a directory entry never references a cluster the FAT does not hold.
     file->startcluster = 0;
 
-#if FATFS_INC_LFN_SUPPORT
-    // Generate a short filename & tail
-    tailNum = 0;
-    do
-    {
-        // Create a standard short filename (without tail)
-        fatfs_lfn_create_sfn(shortFilename, file->filename);
-
-        // If second hit or more, generate a ~n tail
-        if (tailNum != 0)
-            fatfs_lfn_generate_tail((char*)file->shortfilename, shortFilename, tailNum);
-        // Try with no tail if first entry
-        else
-            memcpy(file->shortfilename, shortFilename, FAT_SFN_SIZE_FULL);
-
-        // Check if entry exists already or not
-        io = fatfs_io_error_count();
-        if (fatfs_sfn_exists(&_fs, file->parentcluster, (char*)file->shortfilename) == 0)
-        {
-            // FIO-S1.3-A: a failed scan is not "free name"
-            if (fatfs_io_error_count() != io)
-            {
-                err = fatfs_io_error_last();
-                goto fail_free_chain;
-            }
-            break;
-        }
-
-        tailNum++;
-    }
-    while (tailNum < 9999);
-
-    // We reached the max number of duplicate short file names (unlikely!)
-    if (tailNum == 9999)
-    {
-        err = FL_ERR_EXISTS;
-        goto fail_free_chain;
-    }
-#else
-    // Create a standard short filename (without tail)
-    if (!fatfs_lfn_create_sfn(shortFilename, file->filename))
-    {
-        err = FL_ERR_ARG;
-        goto fail_free_chain;
-    }
-
-    // Copy to SFN space
-    memcpy(file->shortfilename, shortFilename, FAT_SFN_SIZE_FULL);
-
-    // Check if entry exists already
+    // FIO-SAVE-L1 (R33/D13): read-only directory-space preflight
     io = fatfs_io_error_count();
-    if (fatfs_sfn_exists(&_fs, file->parentcluster, (char*)file->shortfilename))
+    if (!fatfs_dir_entry_space(&_fs, file->parentcluster, (char*)file->filename))
     {
-        err = FL_ERR_EXISTS;
-        goto fail_free_chain;
+        _free_file(file);
+        FL_SET_ERROR(_fl_error_since(io, fatfs_dir_space_reason()));
+        return NULL;
     }
-    if (fatfs_io_error_count() != io)
-    {
-        err = fatfs_io_error_last();
-        goto fail_free_chain;
-    }
-#endif
 
-    // Add file to disk
+    // Add file to disk (first write)
     io = fatfs_io_error_count();
     if (!fatfs_add_file_entry(&_fs, file->parentcluster, (char*)file->filename, (char*)file->shortfilename, file->startcluster, 0, 0))
     {
-        err = _fl_error_since(io, FL_ERR_DIR_FULL);
-        goto fail_free_chain;
+        err = _fl_error_since(io, fatfs_dir_space_reason());
+        _free_file(file);
+        FL_SET_ERROR(err);
+        return NULL;
     }
 
     // General
@@ -773,16 +782,6 @@ static FL_FILE* _create_file(const char *filename)
     }
 
     return file;
-
-fail_free_chain:
-    // Release the allocated cluster in the cached FAT; keep the original error
-    // (FIO-S1.3-D: a failed release is reported via fl_last_rollback_error)
-    io = fatfs_io_error_count();
-    if (!fatfs_free_cluster_chain(&_fs, file->startcluster))
-        fatfs_cleanup_failure_note(io);
-    _free_file(file);
-    FL_SET_ERROR(err);
-    return NULL;
 }
 #endif
 //-----------------------------------------------------------------------------
@@ -959,6 +958,12 @@ int fl_attach_media(fn_diskio_read rd, fn_diskio_write wr)
     }
 
     _filelib_valid = 1;
+
+    // FIO-SAVE-L1 (R27): a new attach event (not a media identity)
+    _fl_attach_generation++;
+    if (_fl_attach_generation == 0)
+        _fl_attach_generation = 1;
+    fatfs_geometry_set_attach(_fl_attach_generation, wr != NULL);
     return FAT_INIT_OK;
 }
 //-----------------------------------------------------------------------------
@@ -984,6 +989,8 @@ void fl_shutdown(void)
         if (!fat_list_first(&_open_file_list))
             fatfs_fat_discard(&_fs);
     }
+    // FIO-SAVE-L1 (R27): the volume stays attached; the snapshot stays valid
+    fatfs_geometry_note_shutdown();
     FL_UNLOCK(&_fs);
 }
 //-----------------------------------------------------------------------------
@@ -994,6 +1001,8 @@ void* fl_fopen(const char *path, const char *mode)
     int i;
     FL_FILE* file;
     uint8 flags = 0;
+    int policy;
+    int created = 0;
 
     // If first call to library, initialise
     CHECK_FL_INIT();
@@ -1076,6 +1085,13 @@ void* fl_fopen(const char *path, const char *mode)
 
     file = NULL;
 
+    // FIO-SAVE-L1 (R25): any write intent resolves every component STRICTly
+    // (FIO-SAVE-L1-B-R1 RV03: with fold-equivalent foreign names treated as
+    // ambiguous); read-only opens keep the legacy padded short-extension
+    // compatibility
+    policy = (flags & (FILE_WRITE | FILE_APPEND | FILE_CREATE | FILE_ERASE)) ?
+             FATFS_LOOKUP_MUTATE : FATFS_LOOKUP_LEGACY_READ;
+
 #if FATFS_INC_WRITE_SUPPORT == 0
     // No write support!
     flags &= ~(FILE_CREATE | FILE_WRITE | FILE_APPEND);
@@ -1090,7 +1106,7 @@ void* fl_fopen(const char *path, const char *mode)
     // Read
     if (flags & FILE_READ)
     {
-        file = _open_file(path);
+        file = _open_file(path, policy);
 
         // FIO-S1.3-A: only a genuine "not found" may lead to creation
         if (!file && _fl_last_error != FL_ERR_NOT_FOUND)
@@ -1102,13 +1118,26 @@ void* fl_fopen(const char *path, const char *mode)
     if (!file && (flags & FILE_CREATE))
     {
         file = _create_file(path);
+        created = (file != NULL);
 
         // Write Existing (and not open due to read or create).
         // FIO-S1.3-A: only when creation failed because the file exists;
         // never after a failed creation attempt.
         if (!file && !(flags & FILE_READ) && _fl_last_error == FL_ERR_EXISTS)
             if (flags & (FILE_WRITE | FILE_APPEND))
-                file = _open_file(path);
+                file = _open_file(path, policy);
+    }
+
+    // FIO-SAVE-L1 (R26): an existing READ_ONLY file is never opened for
+    // writing, appending or truncation (before any write). HIDDEN and SYSTEM
+    // alone do not prevent mutation (owner decision).
+    if (file && !created && (flags & (FILE_WRITE | FILE_APPEND | FILE_ERASE)) &&
+        (_fl_open_attr & FILE_ATTR_READ_ONLY))
+    {
+        _free_file(file);
+        file = NULL;
+        FL_SET_ERROR(FL_ERR_ACCESS);
+        goto done;
     }
 
     // FIO-S1.3-E (W01): "w" / "w+" truncate an existing file to zero length.
@@ -2150,7 +2179,18 @@ int fl_remove( const char * filename )
     FL_LOCK(&_fs);
 
     // Use _open_file as this will check if the file is already open!
-    file = _open_file(filename);
+    // FIO-SAVE-L1 (R25): a mutation resolves every component STRICTly
+    // (FIO-SAVE-L1-B-R1 RV03: MUTATE)
+    file = _open_file(filename, FATFS_LOOKUP_MUTATE);
+
+    // FIO-SAVE-L1 (R26): a READ_ONLY file is never removed (before any write)
+    if (file && (_fl_open_attr & FILE_ATTR_READ_ONLY))
+    {
+        _free_file(file);
+        file = NULL;
+        FL_SET_ERROR(FL_ERR_ACCESS);
+    }
+
     if (file)
     {
         file->flags = FILE_READ;
@@ -2279,7 +2319,7 @@ FL_DIR* fl_opendir(const char* path, FL_DIR *dir)
         cluster = fatfs_get_root_cluster(&_fs);
     // Find parent directory start cluster
     else
-        res = _open_directory((char*)path, &cluster);
+        res = _open_directory((char*)path, &cluster, FATFS_LOOKUP_LEGACY_READ, NULL);
 
     if (res)
         fatfs_list_directory_start(&_fs, dir, cluster);
@@ -2302,7 +2342,17 @@ int fl_readdir(FL_DIR *dirls, fl_dirent *entry)
 
     FL_LOCK(&_fs);
 
-    res = fatfs_list_directory_next(&_fs, dirls, entry);
+    // FIO-SAVE-L1 (R31): -1 at the end of the directory (fl_last_error() ==
+    // FL_OK) and on a traversal error (fl_last_error() = FL_ERR_READ/CHAIN)
+    {
+        uint32 io;
+
+        FL_RESET_ERRORS();
+        io = fatfs_io_error_count();
+        res = fatfs_list_directory_next(&_fs, dirls, entry);
+        if (!res && fatfs_io_error_count() != io)
+            FL_SET_ERROR(fatfs_io_error_last());
+    }
 
     FL_UNLOCK(&_fs);
 
@@ -2343,9 +2393,174 @@ int fl_is_dir(const char *path)
 #if FATFS_INC_FORMAT_SUPPORT
 int fl_format(uint32 volume_sectors, const char *name)
 {
+    // FIO-SAVE-L1 (R27): the geometry changes; no snapshot until a new attach
+    fatfs_geometry_invalidate();
     return fatfs_format(&_fs, volume_sectors, name);
 }
 #endif /*FATFS_INC_FORMAT_SUPPORT*/
+//-----------------------------------------------------------------------------
+// FIO-SAVE-L1 (R12/R33): fl_fcreate: exclusive create (see fat_filelib.h)
+//-----------------------------------------------------------------------------
+#if FATFS_INC_WRITE_SUPPORT
+void* fl_fcreate(const char *path)
+{
+    FL_FILE *file;
+
+    // If first call to library, initialise
+    CHECK_FL_INIT();
+
+    FL_RESET_ERRORS();
+
+    if (!_filelib_valid)
+    {
+        FL_SET_ERROR(FL_ERR_NOT_MOUNTED);
+        return NULL;
+    }
+
+    if (!_fs.disk_io.write_media)
+    {
+        FL_SET_ERROR(FL_ERR_ACCESS);
+        return NULL;
+    }
+
+    if (!path || strlen(path) >= FATFS_MAX_LONG_FILENAME)
+    {
+        FL_SET_ERROR(FL_ERR_ARG);
+        return NULL;
+    }
+
+    FL_LOCK(&_fs);
+
+    // Unwritten FAT changes (for example of another open file) could be
+    // written back by a FAT window eviction during the read-only preflight;
+    // refuse instead of writing them (the zero-write guarantee)
+    if (fatfs_fat_dirty(&_fs))
+    {
+        FL_UNLOCK(&_fs);
+        FL_SET_ERROR(FL_ERR_BUSY);
+        return NULL;
+    }
+
+    // Shared creation path without any existing-file fallback
+    file = _create_file(path);
+    if (file)
+    {
+        file->flags = FILE_WRITE;
+        FL_SET_ERROR(FL_OK);
+    }
+
+    FL_UNLOCK(&_fs);
+    return file;
+}
+#endif
+//-----------------------------------------------------------------------------
+// FIO-SAVE-L1 (R14/R25): fl_lookup: lookup without a handle and without writes
+//-----------------------------------------------------------------------------
+int fl_lookup(const char *path, int policy, struct fl_lookup_result *out)
+{
+    static char lpath[FATFS_MAX_LONG_FILENAME];
+    static char lname[FATFS_MAX_LONG_FILENAME];
+    struct fat_dir_entry e;
+    uint32 parent;
+    int legacy = 0, legacy_parent = 0, err = 0, r;
+
+    // If first call to library, initialise
+    CHECK_FL_INIT();
+
+    FL_RESET_ERRORS();
+
+    if (!path || !out || (policy != FL_LOOKUP_STRICT && policy != FL_LOOKUP_LEGACY_READ))
+    {
+        FL_SET_ERROR(FL_ERR_ARG);
+        return -1;
+    }
+
+    memset(out, 0, sizeof(*out));
+
+    if (!_filelib_valid)
+    {
+        FL_SET_ERROR(FL_ERR_NOT_MOUNTED);
+        return -1;
+    }
+
+    FL_LOCK(&_fs);
+
+    // FIO-SAVE-L1-B-R1 (RV01): a traversal may need FAT windows that the cache
+    // does not hold; evicting a window with unwritten changes (for example of
+    // an open write handle) would write it back. Refuse instead: no write, no
+    // flush of unrelated pending state, handles and pending data unchanged.
+    if (fatfs_fat_dirty(&_fs))
+    {
+        FL_UNLOCK(&_fs);
+        FL_SET_ERROR(FL_ERR_BUSY);
+        return -1;
+    }
+
+    memset(lpath, 0, sizeof(lpath));
+    memset(lname, 0, sizeof(lname));
+    if (fatfs_split_path((char*)path, lpath, sizeof(lpath), lname, sizeof(lname)) == -1 ||
+        (policy == FL_LOOKUP_STRICT ? !fatfs_component_valid(lname) : !fatfs_component_valid_legacy(lname)))
+    {
+        FL_UNLOCK(&_fs);
+        FL_SET_ERROR(FL_ERR_ARG);
+        return -1;
+    }
+
+    if (lpath[0] == 0)
+        parent = fatfs_get_root_cluster(&_fs);
+    else if (!_open_directory(lpath, &parent, policy, &legacy_parent))
+    {
+        FL_UNLOCK(&_fs);
+        return -1;          // error set by _open_directory
+    }
+
+    r = fatfs_lookup_entry(&_fs, parent, lname, policy, &e, &legacy, &err);
+    FL_UNLOCK(&_fs);
+
+    if (r < 0)
+    {
+        FL_SET_ERROR(err);
+        return -1;
+    }
+
+    out->legacy_parent = (uint8)legacy_parent;
+    if (r == 0)
+    {
+        out->kind = FL_LOOKUP_NONE;
+        return 0;
+    }
+
+    out->kind = fatfs_entry_is_dir(&e) ? FL_LOOKUP_DIR : FL_LOOKUP_FILE;
+    out->start_cluster = ((FAT_HTONS((uint32)e.FstClusHI))<<16) + FAT_HTONS(e.FstClusLO);
+    out->size = FAT_HTONL(e.FileSize);
+    out->attr = e.Attr;
+    memcpy(out->sfn, e.Name, FAT_SFN_SIZE_FULL);
+    out->legacy_match = (uint8)legacy;
+    return 0;
+}
+//-----------------------------------------------------------------------------
+// FIO-SAVE-L1 (R15/R27): fl_get_geometry: copy of the attached geometry
+//-----------------------------------------------------------------------------
+int fl_get_geometry(struct fl_geometry *out)
+{
+    // If first call to library, initialise
+    CHECK_FL_INIT();
+
+    FL_RESET_ERRORS();
+
+    if (!out)
+    {
+        FL_SET_ERROR(FL_ERR_ARG);
+        return -1;
+    }
+
+    if (!_filelib_valid || !fatfs_geometry_get(out))
+    {
+        FL_SET_ERROR(FL_ERR_NOT_MOUNTED);
+        return -1;
+    }
+    return 0;
+}
 //-----------------------------------------------------------------------------
 // fl_get_fs:
 //-----------------------------------------------------------------------------

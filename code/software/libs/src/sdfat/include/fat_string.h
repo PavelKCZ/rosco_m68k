@@ -12,6 +12,12 @@ int fatfs_string_ends_with_slash(char *path);
 int fatfs_get_sfn_display_name(char* out, char* in);
 int fatfs_get_extension(char* filename, char* out, int maxlen);
 int fatfs_create_path_string(char* path, char *filename, char* out, int maxlen);
+// FIO-SAVE-L1
+int fatfs_names_equal(const char *a, const char *b);
+int fatfs_sfn_display(const unsigned char *sfn11, char *out);
+int fatfs_legacy_padded_equal(const char *query, const char *display);
+int fatfs_component_valid(const char *component);
+int fatfs_component_valid_legacy(const char *component);
 
 #ifndef NULL
     #define NULL 0

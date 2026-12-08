@@ -63,6 +63,60 @@
 static struct fatfs * _fatfs_fsinfo_fs = 0;
 static int            _fatfs_fsinfo_done = 0;
 
+// FIO-SAVE-L1 (R28): FSInfo classification made read-only by fatfs_init
+static struct fatfs * _fatfs_fsinfo_state_fs = 0;
+static int            _fatfs_fsinfo_state = FATFS_FSINFO_UNCLASSIFIED;
+
+// FIO-SAVE-L1 (R31): incremented on every change of a cached FAT entry and on
+// every (re)initialisation; invalidates the directory chain-walk cache
+static uint32         _fatfs_fat_generation = 1;
+
+uint32 fatfs_fat_generation(void)
+{
+    return _fatfs_fat_generation;
+}
+
+// FIO-SAVE-L1-B-R1 (RV05): reserved-area layout of the attached volume
+static struct fatfs * _fatfs_fsinfo_layout_fs = 0;
+static uint32         _fatfs_fsinfo_rsvd_end = 0;
+static uint16         _fatfs_fsinfo_bkboot = 0;
+
+void fatfs_fsinfo_set_layout(struct fatfs *fs, uint32 rsvd_end_lba, uint16 bkboot)
+{
+    _fatfs_fsinfo_layout_fs = fs;
+    _fatfs_fsinfo_rsvd_end = rsvd_end_lba;
+    _fatfs_fsinfo_bkboot = bkboot;
+}
+
+// 1 if the BPB_FSInfo sector may hold FSInfo: a reserved-area sector other
+// than the boot sector (0) and the backup boot sector, never 0xFFFF, and never
+// inside any FAT copy (in particular not inside FAT 0 when a later copy is the
+// active one)
+int fatfs_fsinfo_location_ok(struct fatfs *fs)
+{
+    uint32 lba = fs->lba_begin + fs->fs_info_sector;
+    int known = (_fatfs_fsinfo_layout_fs == fs && _fatfs_fsinfo_rsvd_end != 0);
+    uint32 end = known ? _fatfs_fsinfo_rsvd_end : fs->fat_begin_lba;
+
+    if (fs->fs_info_sector < 1 || fs->fs_info_sector == 0xFFFF || lba >= end)
+        return 0;
+    if (known && _fatfs_fsinfo_bkboot != 0 && _fatfs_fsinfo_bkboot != 0xFFFF &&
+        fs->fs_info_sector == _fatfs_fsinfo_bkboot)
+        return 0;
+    return 1;
+}
+
+void fatfs_fsinfo_set_state(struct fatfs *fs, int state)
+{
+    _fatfs_fsinfo_state_fs = fs;
+    _fatfs_fsinfo_state = state;
+}
+
+int fatfs_fsinfo_get_state(struct fatfs *fs)
+{
+    return (_fatfs_fsinfo_state_fs == fs) ? _fatfs_fsinfo_state : FATFS_FSINFO_UNCLASSIFIED;
+}
+
 void fatfs_fat_init(struct fatfs *fs)
 {
     int i;
@@ -70,6 +124,11 @@ void fatfs_fat_init(struct fatfs *fs)
     // FIO-S1.3-E (W21): a (re)initialised volume has not been handled yet
     _fatfs_fsinfo_fs = fs;
     _fatfs_fsinfo_done = 0;
+
+    // FIO-SAVE-L1 (R28/R31): not classified yet; chain-walk cache invalid
+    fatfs_fsinfo_set_state(fs, FATFS_FSINFO_UNCLASSIFIED);
+    fatfs_fsinfo_set_layout(fs, 0, 0);
+    _fatfs_fat_generation++;
 
     // FIO-S1.3-B: a (re)initialised or reformatted volume has no recorded
     // cluster range until fatfs_init validates it
@@ -342,7 +401,7 @@ void fatfs_set_fs_info_next_free_cluster(struct fatfs *fs, uint32 newValue)
 // sector to 0xFFFFFFFF ("unknown") and write it, so that the medium never holds
 // a stale count or hint once FAT changes start to reach it. Nothing is written
 // if FSInfo does not apply (FAT16, no write access), is not valid (location
-// outside the reserved area, wrong signatures) or already holds unknown
+// rule fatfs_fsinfo_location_ok, wrong signatures) or already holds unknown
 // values. The sector is read and written directly (not through the FAT window
 // cache) and only bytes 488..495 change. Returns 0 on a media failure (the
 // caller's FAT change is then refused and can be retried).
@@ -351,6 +410,8 @@ int fatfs_fsinfo_invalidate(struct fatfs *fs)
 {
     uint8 sector[FAT_SECTOR_SIZE];
     uint32 lba;
+    int state;
+    int location_ok;
 
     if (_fatfs_fsinfo_fs == fs && _fatfs_fsinfo_done)
         return 1;
@@ -363,20 +424,50 @@ int fatfs_fsinfo_invalidate(struct fatfs *fs)
         return 1;
     }
 
-    // FSInfo must lie in the reserved area, before the (active) FAT
-    lba = fs->lba_begin + fs->fs_info_sector;
-    if (fs->fs_info_sector < 1 || fs->fs_info_sector == 0xFFFF || lba >= fs->fat_begin_lba)
+    // FIO-SAVE-L1 (R28): the attach-time classification decides first
+    state = fatfs_fsinfo_get_state(fs);
+    if (state == FATFS_FSINFO_INVALID || state == FATFS_FSINFO_NOT_APPLICABLE)
     {
+        // never written
+        _fatfs_fsinfo_done = 1;
+        return 1;
+    }
+    if (state == FATFS_FSINFO_UNAVAILABLE)
+    {
+        // The FSInfo sector could not be classified: refuse the FAT change
+        // (no FSInfo write without a successful classification)
+        fatfs_io_error_note(FATFS_ERR_FSINFO);
+        return 0;
+    }
+
+    // FSInfo must lie in the reserved area (FIO-SAVE-L1-B-R1 RV05: the same
+    // rule as the attach-time classification)
+    lba = fs->lba_begin + fs->fs_info_sector;
+    location_ok = fatfs_fsinfo_location_ok(fs);
+    if (!location_ok)
+    {
+        if (state == FATFS_FSINFO_VALID)
+        {
+            // FIO-SAVE-L1 (R28): runtime revalidation failed
+            fatfs_io_error_note(FATFS_ERR_FSINFO);
+            return 0;
+        }
         _fatfs_fsinfo_done = 1;
         return 1;
     }
 
+    // Revalidate with the current sector contents (never trust attach time alone)
     if (!fs->disk_io.read_media(lba, sector, 1))
         return 0;
 
     if (GET_32BIT_WORD(sector, 0) != 0x41615252 || GET_32BIT_WORD(sector, 484) != 0x61417272 ||
         GET_32BIT_WORD(sector, 508) != 0xAA550000)
     {
+        if (state == FATFS_FSINFO_VALID)
+        {
+            fatfs_io_error_note(FATFS_ERR_FSINFO);
+            return 0;
+        }
         _fatfs_fsinfo_done = 1;
         return 1;
     }
@@ -394,6 +485,40 @@ int fatfs_fsinfo_invalidate(struct fatfs *fs)
         return 0;
 
     _fatfs_fsinfo_done = 1;
+    return 1;
+}
+//-----------------------------------------------------------------------------
+// FIO-SAVE-L1 (R31): fatfs_fat_get_raw: the raw FAT entry of a valid cluster
+// (FAT32 masked to 28 bits). Returns 1, or 0 on an invalid cluster number or a
+// FAT read failure (the latter is recorded in the I/O error count).
+//-----------------------------------------------------------------------------
+int fatfs_fat_get_raw(struct fatfs *fs, uint32 cluster, uint32 *value)
+{
+    uint32 fat_sector_offset, position;
+    struct fat_buffer *pbuf;
+
+    if (cluster < 2 || cluster > fatfs_max_cluster(fs))
+        return 0;
+
+    if (fs->fat_type == FAT_TYPE_16)
+        fat_sector_offset = cluster / 256;
+    else
+        fat_sector_offset = cluster / 128;
+
+    pbuf = fatfs_fat_read_sector(fs, fs->fat_begin_lba + fat_sector_offset);
+    if (!pbuf)
+        return 0;
+
+    if (fs->fat_type == FAT_TYPE_16)
+    {
+        position = (cluster - (fat_sector_offset * 256)) * 2;
+        *value = FAT16_GET_16BIT_WORD(pbuf, (uint16)position);
+    }
+    else
+    {
+        position = (cluster - (fat_sector_offset * 128)) * 4;
+        *value = FAT32_GET_32BIT_WORD(pbuf, (uint16)position) & 0x0FFFFFFF;
+    }
     return 1;
 }
 //-----------------------------------------------------------------------------
@@ -483,6 +608,9 @@ int fatfs_fat_set_cluster(struct fatfs *fs, uint32 cluster, uint32 next_cluster)
     // FIO-S1.3-E (W21): FSInfo is invalidated before the first FAT change
     if (!fatfs_fsinfo_invalidate(fs))
         return 0;
+
+    // FIO-SAVE-L1 (R31): cached directory chain walks are no longer valid
+    _fatfs_fat_generation++;
 
     // Find which sector of FAT table to read
     if (fs->fat_type == FAT_TYPE_16)

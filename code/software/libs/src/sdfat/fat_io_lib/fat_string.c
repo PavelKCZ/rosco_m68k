@@ -125,8 +125,16 @@ int fatfs_get_substring(char *path, int levelreq, char *output, int max_len)
         if (*path == expectedchar) levels++;
 
         // If correct level and the character is not a '\' or '/' then copy text to 'output'
-        if ( (levels == levelreq) && (*path != expectedchar) && (copypnt < (max_len-1)))
+        if ( (levels == levelreq) && (*path != expectedchar))
+        {
+            // FIO-SAVE-L1 (D10): never truncate a component silently
+            if (copypnt >= (max_len-1))
+            {
+                output[0] = '\0';
+                return -1;
+            }
             output[copypnt++] = *path;
+        }
 
         // Increment through path string
         path++;
@@ -166,8 +174,10 @@ int fatfs_split_path(char *full_path, char *path, int max_path, char *filename, 
     else
     {
         strindex = (int)strlen(full_path) - (int)strlen(filename);
+        // FIO-SAVE-L1 (D10): a directory part that does not fit is an error,
+        // never a silently shortened (different) path
         if (strindex > max_path)
-            strindex = max_path;
+            return -1;
 
         memcpy(path, full_path, strindex);
         path[strindex-1] = '\0';
@@ -436,6 +446,127 @@ int fatfs_create_path_string(char* path, char *filename, char* out, int maxlen)
 //-----------------------------------------------------------------------------
 // Test Bench
 //-----------------------------------------------------------------------------
+//-----------------------------------------------------------------------------
+// FIO-SAVE-L1 (D9, R25): exact name comparison and canonical SFN display
+//-----------------------------------------------------------------------------
+static char _ascii_lower(char c)
+{
+    return (c >= 'A' && c <= 'Z') ? (char)(c + 32) : c;
+}
+
+// 1 if a and b are equal ignoring ASCII case only (no trimming of any kind)
+int fatfs_names_equal(const char *a, const char *b)
+{
+    while (*a && *b)
+    {
+        if (_ascii_lower(*a) != _ascii_lower(*b))
+            return 0;
+        a++;
+        b++;
+    }
+    return *a == 0 && *b == 0;
+}
+
+// Canonical display form of an 11-byte SFN: the base without trailing spaces,
+// plus "." and the extension without trailing spaces if the extension is not
+// empty. Returns 1 if the form is printable ASCII (0x20..0x7E, Name[0] not the
+// 0x05 escape of 0xE5); returns 0 otherwise (the entry is then never matched by
+// a name, R32). out must hold 13 bytes.
+int fatfs_sfn_display(const unsigned char *sfn11, char *out)
+{
+    int i, n = 0, blen = 8, elen = 3, ok = 1;
+
+    while (blen > 0 && sfn11[blen-1] == ' ')
+        blen--;
+    while (elen > 0 && sfn11[8+elen-1] == ' ')
+        elen--;
+    for (i = 0; i < blen; i++)
+    {
+        if (sfn11[i] < 0x20 || sfn11[i] > 0x7E || (i == 0 && sfn11[0] == 0x05))
+            ok = 0;
+        out[n++] = (char)sfn11[i];
+    }
+    if (elen)
+    {
+        out[n++] = '.';
+        for (i = 0; i < elen; i++)
+        {
+            if (sfn11[8+i] < 0x20 || sfn11[8+i] > 0x7E)
+                ok = 0;
+            out[n++] = (char)sfn11[8+i];
+        }
+    }
+    out[n] = 0;
+    return ok && blen > 0;
+}
+
+// Read-only legacy compatibility (rule c): a query whose 1- or 2-character
+// extension is right-padded with spaces to 3 characters (as produced by the SD
+// menu and by Kilo68k's Open retry) matches the canonical display form d of an
+// SFN. Returns 1 on a match.
+int fatfs_legacy_padded_equal(const char *query, const char *d)
+{
+    char tmp[13];
+    int len = (int)strlen(query);
+    int end = len, dot = -1, i;
+
+    while (end > 0 && query[end-1] == ' ')
+        end--;
+    if (end == len || end > 12)
+        return 0;
+    for (i = 0; i < end; i++)
+        if (query[i] == '.')
+            dot = i;
+    // the padded extension (characters after the dot, spaces included) is 3 long,
+    // the unpadded one 1 or 2
+    if (dot < 0 || len - dot - 1 != 3 || end - dot - 1 < 1 || end - dot - 1 > 2)
+        return 0;
+    memcpy(tmp, query, (size_t)end);
+    tmp[end] = 0;
+    return fatfs_names_equal(tmp, d);
+}
+
+// R25: LEGACY_READ component syntax: 1..255 printable ASCII characters without
+// " * / : < > ? \ | (trailing spaces and dots are permitted: the padded
+// compatibility form ends with spaces). A component that violates it is an
+// error (FL_ERR_ARG), never "not found".
+int fatfs_component_valid_legacy(const char *c)
+{
+    int len = (int)strlen(c), i;
+
+    if (len < 1 || len > 255)
+        return 0;
+    for (i = 0; i < len; i++)
+    {
+        unsigned char ch = (unsigned char)c[i];
+
+        if (ch < 0x20 || ch > 0x7E || ch == '"' || ch == '*' || ch == '/' || ch == ':' ||
+            ch == '<' || ch == '>' || ch == '?' || ch == '\\' || ch == '|')
+            return 0;
+    }
+    return 1;
+}
+
+// R25: STRICT component syntax: 1..255 printable ASCII characters, none of
+// " * / : < > ? \ |, not "." or "..", not ending in a space or a dot.
+int fatfs_component_valid(const char *c)
+{
+    int len = (int)strlen(c), i;
+
+    if (len < 1 || len > 255)
+        return 0;
+    for (i = 0; i < len; i++)
+    {
+        unsigned char ch = (unsigned char)c[i];
+
+        if (ch < 0x20 || ch > 0x7E || ch == '"' || ch == '*' || ch == '/' || ch == ':' ||
+            ch == '<' || ch == '>' || ch == '?' || ch == '\\' || ch == '|')
+            return 0;
+    }
+    if (c[len-1] == ' ' || c[len-1] == '.')
+        return 0;
+    return 1;
+}
 #ifdef FAT_STRING_TESTBENCH
 void main(void)
 {

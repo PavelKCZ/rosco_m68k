@@ -135,6 +135,14 @@ int fatfs_allocate_free_space(struct fatfs *fs, int newFile, uint32 *startCluste
 //-----------------------------------------------------------------------------
 // FIO-S1.3-E (W20): 'may_extend' = 0 only checks; at the end of an extendable
 // directory it then reports success (the directory can grow) without allocating.
+// FIO-SAVE-L1 (D13): logical reason of the last "no directory space" result
+static int _fatfs_dir_space_reason = FATFS_ERR_DIR_FULL;
+
+int fatfs_dir_space_reason(void)
+{
+    return _fatfs_dir_space_reason;
+}
+
 static int fatfs_find_free_dir_offset(struct fatfs *fs, uint32 dirCluster, int entryCount, uint32 *pSector, uint8 *pOffset, int may_extend)
 {
     STRUCT_PACKED_VOLATILE struct fat_dir_entry *directoryEntry;
@@ -144,6 +152,8 @@ static int fatfs_find_free_dir_offset(struct fatfs *fs, uint32 dirCluster, int e
     int x=0;
     int possible_spaces = 0;
     int start_recorded = 0;
+
+    _fatfs_dir_space_reason = FATFS_ERR_DIR_FULL;
 
     // No entries required?
     if (entryCount == 0)
@@ -155,10 +165,10 @@ static int fatfs_find_free_dir_offset(struct fatfs *fs, uint32 dirCluster, int e
         uint32 io = fatfs_io_error_count();
 
         // Read sector
-        if (fatfs_sector_reader(fs, dirCluster, x++, 0))
+        if (fatfs_dir_sector(fs, dirCluster, (uint32)(x++)))
         {
             // Analyse Sector
-            for (item = 0; item < FAT_DIR_ENTRIES_PER_SECTOR; item++)
+            for (item = 0; item < fatfs_dir_slots(fs, dirCluster, (uint32)(x - 1)); item++)
             {
                 // Create the multiplier for sector access
                 recordoffset = FAT_DIR_ENTRY_SIZE * item;
@@ -244,7 +254,20 @@ static int fatfs_find_free_dir_offset(struct fatfs *fs, uint32 dirCluster, int e
             return 0;
         // Check only: an extendable directory can grow
         else if (!may_extend)
+        {
+            uint32 probe;
+
+            // FIO-SAVE-L1 (D13/R33): check only - an extension needs a free
+            // cluster; finding none is "no space", not "directory full".
+            // Read-only (no FAT change).
+            if (!fatfs_find_blank_cluster(fs, fs->rootdir_first_cluster, &probe))
+            {
+                if (fatfs_io_error_count() == io)
+                    _fatfs_dir_space_reason = FATFS_ERR_NO_SPACE;
+                return 0;
+            }
             return 1;
+        }
         // Run out of free space in the directory, allocate some more
         else
         {
@@ -252,7 +275,12 @@ static int fatfs_find_free_dir_offset(struct fatfs *fs, uint32 dirCluster, int e
 
             // Get a new cluster for directory
             if (!fatfs_find_blank_cluster(fs, fs->rootdir_first_cluster, &newCluster))
+            {
+                // FIO-SAVE-L1 (D13): no free cluster = no space (before any write)
+                if (fatfs_io_error_count() == io)
+                    _fatfs_dir_space_reason = FATFS_ERR_NO_SPACE;
                 return 0;
+            }
 
             // FIO-S1.3-C: erase the new directory cluster *before* it is linked,
             // so the directory can never contain a cluster with stale contents
@@ -356,10 +384,10 @@ int fatfs_add_file_entry(struct fatfs *fs, uint32 dirCluster, char *filename, ch
     while (1)
     {
         // Read sector
-        if (fatfs_sector_reader(fs, dirCluster, x++, 0))
+        if (fatfs_dir_sector(fs, dirCluster, (uint32)(x++)))
         {
             // Analyse Sector
-            for (item = 0; item < FAT_DIR_ENTRIES_PER_SECTOR; item++)
+            for (item = 0; item < fatfs_dir_slots(fs, dirCluster, (uint32)(x - 1)); item++)
             {
                 // Create the multiplier for sector access
                 recordoffset = FAT_DIR_ENTRY_SIZE * item;

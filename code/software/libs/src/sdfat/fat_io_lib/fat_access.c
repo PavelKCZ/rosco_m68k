@@ -37,6 +37,17 @@
 #include "fat_string.h"
 #include "fat_misc.h"
 
+// FIO-SAVE-L1: byte comparison (the project's cstdlib has no memcmp)
+static int _fatfs_bytes_equal(const void *a, const void *b, int n)
+{
+    const uint8 *x = (const uint8 *)a, *y = (const uint8 *)b;
+
+    while (n-- > 0)
+        if (*x++ != *y++)
+            return 0;
+    return 1;
+}
+
 //-----------------------------------------------------------------------------
 // FIO-S1.3-A: media I/O failure record (see fat_access.h)
 //-----------------------------------------------------------------------------
@@ -84,6 +95,637 @@ void fatfs_cleanup_failure_reset(void)
     _fatfs_cleanup_first = 0;
 }
 //-----------------------------------------------------------------------------
+// FIO-SAVE-L1 (R15/R27/R28): geometry snapshot of the attached volume
+//-----------------------------------------------------------------------------
+static struct fl_geometry _fatfs_geom;
+static int                _fatfs_geom_valid = 0;
+static uint8              _fatfs_geom_part_type = 0;
+static uint32             _fatfs_geom_part_lba = 0;
+static uint32             _fatfs_geom_part_count = 0;
+
+void fatfs_geometry_invalidate(void)
+{
+    _fatfs_geom_valid = 0;
+}
+
+int fatfs_geometry_get(struct fl_geometry *out)
+{
+    if (!_fatfs_geom_valid)
+        return 0;
+    *out = _fatfs_geom;
+    return 1;
+}
+
+void fatfs_geometry_set_attach(uint32 generation, int writable)
+{
+    _fatfs_geom.generation = generation;
+    _fatfs_geom.writable = (uint8)(writable ? 1 : 0);
+    _fatfs_geom.shutdown_since_attach = 0;
+}
+
+void fatfs_geometry_note_shutdown(void)
+{
+    if (_fatfs_geom_valid)
+        _fatfs_geom.shutdown_since_attach = 1;
+}
+
+// Read-only FSInfo classification at attach (R28). Never fails the attach.
+static int _fatfs_fsinfo_classify(struct fatfs *fs, uint16 bkboot)
+{
+    uint32 lba;
+
+    if (fs->fat_type != FAT_TYPE_32)
+        return FATFS_FSINFO_NOT_APPLICABLE;
+
+    // Location rule shared with fatfs_fsinfo_invalidate (FIO-SAVE-L1-B-R1
+    // RV05): a reserved-area sector other than the boot and backup boot
+    // sectors, never inside FAT 0 even when a later FAT copy is active
+    (void)bkboot;
+    lba = fs->lba_begin + fs->fs_info_sector;
+    if (!fatfs_fsinfo_location_ok(fs))
+        return FATFS_FSINFO_INVALID;
+
+    fs->currentsector.address = FAT32_INVALID_CLUSTER;
+    if (!fs->disk_io.read_media(lba, fs->currentsector.sector, 1))
+        return FATFS_FSINFO_UNAVAILABLE;
+
+    if (GET_32BIT_WORD(fs->currentsector.sector, 0) != 0x41615252 ||
+        GET_32BIT_WORD(fs->currentsector.sector, 484) != 0x61417272 ||
+        GET_32BIT_WORD(fs->currentsector.sector, 508) != 0xAA550000)
+        return FATFS_FSINFO_INVALID;
+
+    // Unknown free count / hint (0xFFFFFFFF) is valid
+    return FATFS_FSINFO_VALID;
+}
+
+// Called by fatfs_init with the BPB still in currentsector, just before it
+// reports FAT_INIT_OK
+static void _fatfs_geometry_capture(struct fatfs *fs, uint16 reserved, uint8 nfats_bpb,
+                                    uint32 total_sectors, uint32 count_of_clusters)
+{
+    struct fl_geometry *g = &_fatfs_geom;
+    uint8 *b = fs->currentsector.sector;
+    uint16 ext = (fs->fat_type == FAT_TYPE_32) ? GET_16BIT_WORD(b, BPB_FAT32_EXTFLAGS) : 0;
+    uint16 bkboot = (fs->fat_type == FAT_TYPE_32) ? GET_16BIT_WORD(b, BPB_FAT32_BKBOOTSEC) : 0;
+    uint16 fatsz16 = GET_16BIT_WORD(b, BPB_FATSZ16);
+    uint16 rootent = GET_16BIT_WORD(b, BPB_ROOTENTCNT);
+    uint16 totsec16 = GET_16BIT_WORD(b, BPB_TOTSEC16);
+    int state;
+
+    memset(g, 0, sizeof(*g));
+    g->fat_type = (uint8)((fs->fat_type == FAT_TYPE_32) ? 32 : 16);
+    g->mbr_layout = (uint8)(fs->lba_begin != 0 ? 1 : 0);
+    g->part_type = _fatfs_geom_part_type;
+    g->part_lba = _fatfs_geom_part_lba;
+    g->part_count = _fatfs_geom_part_count;
+    g->lba_begin = fs->lba_begin;
+    g->total_sectors = total_sectors;
+    g->bytes_per_sector = FAT_SECTOR_SIZE;
+    g->sectors_per_cluster = fs->sectors_per_cluster;
+    g->reserved_sectors = reserved;
+    g->num_fats_bpb = nfats_bpb;
+    g->fat_copies_maintained = fs->num_of_fats;
+    g->ext_flags = ext;
+    g->mirrored = (uint8)((fs->fat_type == FAT_TYPE_32 && (ext & 0x0080)) ? 0 : 1);
+    g->active_fat = (uint8)(g->mirrored ? 0 : (ext & 0x000F));
+    g->fat_sectors = fs->fat_sectors;
+    g->fat_region_lba = fs->lba_begin + reserved;
+    g->fat_active_lba = fs->fat_begin_lba;
+    if (fs->fat_type == FAT_TYPE_16)
+    {
+        g->root_lba = fs->lba_begin + fs->rootdir_first_sector;
+        g->root_sectors = fs->rootdir_sectors;
+        g->root_entry_count = fs->root_entry_count;
+        g->root_cluster = 0;
+    }
+    else
+        g->root_cluster = fs->rootdir_first_cluster;
+    g->data_lba = fatfs_lba_of_cluster(fs, 2);
+    g->count_of_clusters = count_of_clusters;
+    g->max_cluster = fatfs_max_cluster(fs);
+    g->fsinfo_sector = (fs->fat_type == FAT_TYPE_32) ? fs->fs_info_sector : 0;
+    g->backup_boot_sector = bkboot;
+    g->raw_fatsz16 = fatsz16;
+    g->raw_rootentcnt = rootent;
+    g->raw_totsec16 = totsec16;
+
+    // FSInfo classification last: it reuses the sector buffer. The layout of
+    // the reserved area is recorded first (FIO-SAVE-L1-B-R1 RV05).
+    fatfs_fsinfo_set_layout(fs, fs->lba_begin + reserved, (fs->fat_type == FAT_TYPE_32) ? bkboot : 0);
+    state = _fatfs_fsinfo_classify(fs, bkboot);
+    g->fsinfo_state = (uint8)state;
+    fatfs_fsinfo_set_state(fs, state);
+
+    _fatfs_geom_valid = 1;
+}
+
+//-----------------------------------------------------------------------------
+// FIO-SAVE-L1 (R31): checked directory traversal
+//-----------------------------------------------------------------------------
+#define FATFS_DIR_MAX_SECTORS   ((FATFS_DIR_MAX_SLOTS * FAT_DIR_ENTRY_SIZE) / FAT_SECTOR_SIZE)
+
+// FIO-SAVE-L1-B-R1 (RV02): the walk state includes Brent's cycle detection
+// (constant memory: the saved "tortoise" cluster, the current power of two and
+// the step count since the last save). A cycle is detected after at most
+// about 2 * (tail + cycle length) links, independently of the 65536-slot bound.
+static struct
+{
+    struct fatfs *fs;
+    uint32 generation;
+    uint32 start;
+    uint32 index;
+    uint32 cluster;
+    uint32 tortoise;
+    uint32 power;
+    uint32 lam;
+} _fatfs_walk = { 0, 0, 0, 0, 0, 0, 0, 0 };
+
+// 1 if v can never be a cluster number of a chain: free (0), reserved (1), the
+// reserved values 0xFFF0..0xFFF6 / 0x0FFFFFF0..0x0FFFFFF6 (even when the
+// volume is large enough for them to be <= the maximum cluster), bad
+// (0xFFF7 / 0x0FFFFFF7) or beyond the last cluster of the volume. End-of-chain
+// values are not handled here.
+static int _fatfs_link_invalid(struct fatfs *fs, uint32 v, uint32 max)
+{
+    if (v < 2 || v > max)
+        return 1;
+    if (fs->fat_type == FAT_TYPE_16)
+        return v >= 0xFFF0;
+    return v >= 0x0FFFFFF0;
+}
+
+// Cluster at chain index 'idx' of the chain starting at 'start'.
+// 1 = found, 0 = the chain ends before idx (normal end), -1 = error recorded.
+static int _fatfs_dir_chain(struct fatfs *fs, uint32 start, uint32 idx, uint32 *out)
+{
+    uint32 max = fatfs_max_cluster(fs);
+    uint32 c, i, tortoise, power, lam;
+
+    if (_fatfs_link_invalid(fs, start, max))
+    {
+        fatfs_io_error_note(FATFS_ERR_CHAIN);
+        return -1;
+    }
+
+    if (_fatfs_walk.fs == fs && _fatfs_walk.generation == fatfs_fat_generation() &&
+        _fatfs_walk.start == start && _fatfs_walk.index <= idx)
+    {
+        c = _fatfs_walk.cluster;
+        i = _fatfs_walk.index;
+        tortoise = _fatfs_walk.tortoise;
+        power = _fatfs_walk.power;
+        lam = _fatfs_walk.lam;
+    }
+    else
+    {
+        c = start;
+        i = 0;
+        tortoise = start;
+        power = 1;
+        lam = 0;
+    }
+
+    while (i < idx)
+    {
+        uint32 v;
+        int eoc;
+
+        if (!fatfs_fat_get_raw(fs, c, &v))
+            return -1;      // FAT read failure (recorded by the read wrapper)
+
+        if (fs->fat_type == FAT_TYPE_16)
+            eoc = (v >= 0xFFF8);
+        else
+            eoc = (v >= 0x0FFFFFF8);
+
+        if (eoc)
+            return 0;
+
+        // free (0), reserved (1 and the reserved high values), bad cluster,
+        // or beyond the volume
+        if (_fatfs_link_invalid(fs, v, max))
+        {
+            fatfs_io_error_note(FATFS_ERR_CHAIN);
+            return -1;
+        }
+
+        c = v;
+        i++;
+
+        // Brent: a cluster seen again means a cycle
+        lam++;
+        if (c == tortoise)
+        {
+            fatfs_io_error_note(FATFS_ERR_CHAIN);
+            return -1;
+        }
+        if (lam == power)
+        {
+            tortoise = c;
+            power <<= 1;
+            lam = 0;
+        }
+    }
+
+    _fatfs_walk.fs = fs;
+    _fatfs_walk.generation = fatfs_fat_generation();
+    _fatfs_walk.start = start;
+    _fatfs_walk.index = i;
+    _fatfs_walk.cluster = c;
+    _fatfs_walk.tortoise = tortoise;
+    _fatfs_walk.power = power;
+    _fatfs_walk.lam = lam;
+
+    *out = c;
+    return 1;
+}
+
+int fatfs_dir_slots(struct fatfs *fs, uint32 cluster, uint32 offset)
+{
+    if (fs->fat_type == FAT_TYPE_16 && cluster == 0)
+    {
+        uint32 first = offset * FAT_DIR_ENTRIES_PER_SECTOR;
+
+        if (first >= fs->root_entry_count)
+            return 0;
+        if (fs->root_entry_count - first < FAT_DIR_ENTRIES_PER_SECTOR)
+            return (int)(fs->root_entry_count - first);
+    }
+    return FAT_DIR_ENTRIES_PER_SECTOR;
+}
+
+int fatfs_dir_sector(struct fatfs *fs, uint32 cluster, uint32 offset)
+{
+    uint32 lba;
+
+    if (fs->fat_type == FAT_TYPE_16 && cluster == 0)
+    {
+        // Fixed root: bounded by the root sectors AND the declared entry count
+        if (offset >= fs->rootdir_sectors || fatfs_dir_slots(fs, 0, offset) == 0)
+            return 0;
+        lba = fs->lba_begin + fs->rootdir_first_sector + offset;
+    }
+    else
+    {
+        uint32 spc = fs->sectors_per_cluster;
+        uint32 c;
+        int r;
+
+        if (spc == 0)
+        {
+            fatfs_io_error_note(FATFS_ERR_CHAIN);
+            return 0;
+        }
+
+        r = _fatfs_dir_chain(fs, cluster, offset / spc, &c);
+        if (r <= 0)
+            return 0;   // normal end, or error recorded
+
+        // The directory continues beyond 65536 physical slots: corrupt (or a cycle)
+        if (offset >= FATFS_DIR_MAX_SECTORS)
+        {
+            fatfs_io_error_note(FATFS_ERR_CHAIN);
+            return 0;
+        }
+
+        lba = fatfs_lba_of_cluster(fs, c) + (offset % spc);
+    }
+
+    if (lba != fs->currentsector.address)
+    {
+        fs->currentsector.address = lba;
+        if (fs->disk_io.read_media(lba, fs->currentsector.sector, 1))
+            return 1;
+        fs->currentsector.address = FAT32_INVALID_CLUSTER;
+        return 0;
+    }
+    return 1;
+}
+
+//-----------------------------------------------------------------------------
+// FIO-SAVE-L1 (R14/R24/R25/R32): complete-directory lookup
+//-----------------------------------------------------------------------------
+// Comparison model (FIO-SAVE-L1-B-R1 RV03). Names are compared ASCII
+// case-insensitively. A bound long name is ASCII, foreign-foldable (non-ASCII
+// characters only from U+0130, U+0131 -> 'i', U+017F -> 's', U+212A -> 'k'),
+// or foreign-unfoldable (any other non-ASCII character). Per entry:
+//   1 = match: its ASCII long name or its printable short name (display form)
+//       equals the name; for CREATE also a foldable foreign long name;
+//   2 = fold-equivalent only (MUTATE): its foldable foreign long name equals
+//       the name and neither of the above holds;
+//   0 = no match.
+static int _fatfs_entry_matches(struct lfn_cache *lfn, int bound,
+                                STRUCT_PACKED_VOLATILE struct fat_dir_entry *e,
+                                const char *name, int policy, int *legacy)
+{
+    char d[13];
+    int disp;
+    int fold = 0;
+
+    *legacy = 0;
+
+    // "." and ".." are never matched by a name (R26)
+    if (fatfs_entry_is_dot(e))
+        return 0;
+
+#if FATFS_INC_LFN_SUPPORT
+    // A valid long name matches only if it is ASCII (never by its low bytes).
+    // For creation (R32) a foreign name whose non-ASCII characters can all be
+    // equated with ASCII letters by other systems counts as a collision; for
+    // a mutation it makes the name ambiguous (RV03).
+    if (bound && fatfs_names_equal(name, fatfs_lfn_cache_get(lfn)))
+    {
+        if (!lfn->nonascii || (policy == FATFS_LOOKUP_CREATE && !lfn->unfoldable))
+            return 1;
+        if (policy == FATFS_LOOKUP_MUTATE && !lfn->unfoldable)
+            fold = 1;
+    }
+#else
+    (void)lfn;
+    (void)bound;
+#endif
+
+    disp = fatfs_sfn_display((const unsigned char *)e->Name, d);
+    if (disp && fatfs_names_equal(name, d))
+        return 1;
+
+    if (policy == FATFS_LOOKUP_LEGACY_READ && disp && fatfs_legacy_padded_equal(name, d))
+    {
+        *legacy = 1;
+        return 1;
+    }
+    return fold ? 2 : 0;
+}
+
+int fatfs_lookup_entry(struct fatfs *fs, uint32 Cluster, const char *name, int policy,
+                       STRUCT_PACKED_VOLATILE struct fat_dir_entry *sfEntry, int *legacy, int *err)
+{
+    struct lfn_cache lfn;
+    uint32 io = fatfs_io_error_count();
+    uint32 x;
+    int item, slots;
+    int matches = 0;
+    int folds = 0;
+    int first_legacy = 0;
+    uint8 match_name[FAT_SFN_LEN];
+    int same_sfn = 0;
+    int dummy_legacy;
+    int dummy_err;
+
+    if (!legacy)
+        legacy = &dummy_legacy;
+    if (!err)
+        err = &dummy_err;
+    *legacy = 0;
+    *err = 0;
+
+    if (!name)
+    {
+        *err = FATFS_ERR_CHAIN;
+        return -1;
+    }
+
+    fatfs_lfn_cache_init(&lfn, 1);
+
+    // Pass 1: every physical slot of the directory
+    for (x = 0; ; x++)
+    {
+        if (!fatfs_dir_sector(fs, Cluster, x))
+        {
+            if (fatfs_io_error_count() != io)
+            {
+                *err = fatfs_io_error_last();
+                return -1;
+            }
+            break;
+        }
+
+        slots = fatfs_dir_slots(fs, Cluster, x);
+        for (item = 0; item < slots; item++)
+        {
+            STRUCT_PACKED_VOLATILE struct fat_dir_entry *e =
+                (struct fat_dir_entry *)(fs->currentsector.sector + FAT_DIR_ENTRY_SIZE * item);
+            int bound, leg, r;
+
+#if FATFS_INC_LFN_SUPPORT
+            if (fatfs_entry_lfn_text(e))
+            {
+                fatfs_lfn_cache_entry(&lfn, fs->currentsector.sector + FAT_DIR_ENTRY_SIZE * item);
+                continue;
+            }
+#endif
+            if (!fatfs_entry_sfn_only(e))
+            {
+                fatfs_lfn_cache_init(&lfn, 0);
+                continue;
+            }
+
+            bound = fatfs_lfn_cache_bind(&lfn, (const uint8 *)e->Name);
+
+            r = _fatfs_entry_matches(&lfn, bound, e, name, policy, &leg);
+            if (r == 2)
+                folds++;
+            else if (r == 1)
+            {
+                matches++;
+                if (matches == 1)
+                {
+                    memcpy((uint8 *)sfEntry, (uint8 *)e, sizeof(struct fat_dir_entry));
+                    memcpy(match_name, (const void *)e->Name, FAT_SFN_LEN);
+                    first_legacy = leg;
+                }
+            }
+        }
+    }
+
+    // FIO-SAVE-L1-B-R1 (RV03): a mutation never selects (or creates beside) a
+    // name that another entry may also represent
+    if (folds)
+    {
+        *err = FATFS_ERR_AMBIGUOUS;
+        return -1;
+    }
+
+    if (matches == 0)
+        return 0;
+
+    if (matches > 1)
+    {
+        *err = FATFS_ERR_AMBIGUOUS;
+        return -1;
+    }
+
+    // Pass 2: the matched short name must be unique (mutations address the
+    // entry by its short name)
+    for (x = 0; ; x++)
+    {
+        if (!fatfs_dir_sector(fs, Cluster, x))
+        {
+            if (fatfs_io_error_count() != io)
+            {
+                *err = fatfs_io_error_last();
+                return -1;
+            }
+            break;
+        }
+
+        slots = fatfs_dir_slots(fs, Cluster, x);
+        for (item = 0; item < slots; item++)
+        {
+            STRUCT_PACKED_VOLATILE struct fat_dir_entry *e =
+                (struct fat_dir_entry *)(fs->currentsector.sector + FAT_DIR_ENTRY_SIZE * item);
+
+            if (fatfs_entry_sfn_only(e) && _fatfs_bytes_equal((const void *)e->Name, match_name, FAT_SFN_LEN))
+                same_sfn++;
+        }
+    }
+
+    if (same_sfn != 1)
+    {
+        *err = FATFS_ERR_AMBIGUOUS;
+        return -1;
+    }
+
+    *legacy = first_legacy;
+    return 1;
+}
+
+//-----------------------------------------------------------------------------
+// FIO-SAVE-L1 (R30/R32): SFN namespace occupancy (single pass)
+//-----------------------------------------------------------------------------
+#if FATFS_INC_WRITE_SUPPORT
+// If s (an ASCII display or long name) has the form  base[0..keep) "~" n [ "." ext ]
+// for the given basis and a tail of width w, return n (1..999), else 0.
+static int _fatfs_tail_of(const char *s, const char *basis, int w)
+{
+    int blen = fatfs_sfn_base_length(basis);
+    int keep = blen;
+    int elen = 3;
+    int i, n = 0;
+    char c;
+
+    while (elen > 0 && basis[8 + elen - 1] == ' ')
+        elen--;
+    if (keep > FAT_SFN_SIZE_PARTIAL - 1 - w)
+        keep = FAT_SFN_SIZE_PARTIAL - 1 - w;
+
+    for (i = 0; i < keep; i++)
+    {
+        c = s[i];
+        if (c >= 'a' && c <= 'z')
+            c = (char)(c - 32);
+        if (c != basis[i])
+            return 0;
+    }
+    if (s[keep] != '~')
+        return 0;
+    // w digits, no leading zero
+    if (s[keep + 1] == '0')
+        return 0;
+    for (i = 0; i < w; i++)
+    {
+        c = s[keep + 1 + i];
+        if (c < '0' || c > '9')
+            return 0;
+        n = n * 10 + (c - '0');
+    }
+    s += keep + 1 + w;
+    if (elen == 0)
+        return (*s == 0) ? n : 0;
+    if (*s != '.')
+        return 0;
+    s++;
+    for (i = 0; i < elen; i++)
+    {
+        c = s[i];
+        if (c >= 'a' && c <= 'z')
+            c = (char)(c - 32);
+        if (c != basis[8 + i])
+            return 0;
+    }
+    return (s[elen] == 0) ? n : 0;
+}
+
+int fatfs_sfn_occupancy(struct fatfs *fs, uint32 Cluster, const char *basis, int *raw_used, uint8 *tails)
+{
+    struct lfn_cache lfn;
+    uint32 io = fatfs_io_error_count();
+    uint32 x;
+    int item, slots, w;
+    char basis_disp[13];
+    int basis_disp_ok = fatfs_sfn_display((const unsigned char *)basis, basis_disp);
+
+    *raw_used = 0;
+    fatfs_lfn_cache_init(&lfn, 1);
+
+    for (x = 0; ; x++)
+    {
+        if (!fatfs_dir_sector(fs, Cluster, x))
+        {
+            if (fatfs_io_error_count() != io)
+                return 0;
+            break;
+        }
+
+        slots = fatfs_dir_slots(fs, Cluster, x);
+        for (item = 0; item < slots; item++)
+        {
+            STRUCT_PACKED_VOLATILE struct fat_dir_entry *e =
+                (struct fat_dir_entry *)(fs->currentsector.sector + FAT_DIR_ENTRY_SIZE * item);
+            int bound;
+            char d[13];
+
+#if FATFS_INC_LFN_SUPPORT
+            if (fatfs_entry_lfn_text(e))
+            {
+                fatfs_lfn_cache_entry(&lfn, fs->currentsector.sector + FAT_DIR_ENTRY_SIZE * item);
+                continue;
+            }
+#endif
+            // Every occupied short name participates, whatever its attributes or
+            // characters; a volume label occupies its 11 bytes too (R32)
+            if (fs->currentsector.sector[FAT_DIR_ENTRY_SIZE * item] == FILE_HEADER_BLANK ||
+                fs->currentsector.sector[FAT_DIR_ENTRY_SIZE * item] == FILE_HEADER_DELETED)
+            {
+                fatfs_lfn_cache_init(&lfn, 0);
+                continue;
+            }
+
+            if (_fatfs_bytes_equal((const void *)e->Name, basis, FAT_SFN_LEN))
+                *raw_used = 1;
+
+            bound = fatfs_entry_sfn_only(e) ? fatfs_lfn_cache_bind(&lfn, (const uint8 *)e->Name) : 0;
+            if (!fatfs_entry_sfn_only(e))
+                fatfs_lfn_cache_init(&lfn, 0);
+
+#if FATFS_INC_LFN_SUPPORT
+            if (bound && !lfn.unfoldable && basis_disp_ok &&
+                fatfs_names_equal(fatfs_lfn_cache_get(&lfn), basis_disp))
+                *raw_used = 1;
+#endif
+
+            if (tails)
+            {
+                int disp = fatfs_sfn_display((const unsigned char *)e->Name, d);
+
+                for (w = 1; w <= 3; w++)
+                {
+                    int n;
+
+                    if (disp && (n = _fatfs_tail_of(d, basis, w)) != 0)
+                        tails[n] = 1;
+#if FATFS_INC_LFN_SUPPORT
+                    if (bound && !lfn.unfoldable && (n = _fatfs_tail_of(fatfs_lfn_cache_get(&lfn), basis, w)) != 0)
+                        tails[n] = 1;
+#endif
+                }
+            }
+        }
+    }
+    return 1;
+}
+#endif
+//-----------------------------------------------------------------------------
 // FIO-S1.3-B: valid cluster range of the attached volume (see fat_access.h)
 //-----------------------------------------------------------------------------
 static struct fatfs * _fatfs_limit_fs = 0;
@@ -97,7 +739,13 @@ uint32 fatfs_max_cluster(struct fatfs *fs)
         return _fatfs_limit_max;
 
     // Not initialised by fatfs_init: the FAT capacity is the only known bound
-    return fs->fat_sectors ? (fs->fat_sectors * per_sector) - 1 : 0;
+    // (FIO-SAVE-L1-B-R1 RV02: below the reserved values as well)
+    {
+        uint32 max = fs->fat_sectors ? (fs->fat_sectors * per_sector) - 1 : 0;
+        uint32 reserved_first = (fs->fat_type == FAT_TYPE_16) ? 0xFFF0 : 0x0FFFFFF0;
+
+        return (max >= reserved_first) ? reserved_first - 1 : max;
+    }
 }
 
 // Forget the recorded range of this structure (called by fatfs_fat_init, i.e.
@@ -113,16 +761,25 @@ void fatfs_clear_cluster_limit(struct fatfs *fs)
 
 // Record the valid cluster range: clusters 2 .. count_of_clusters + 1, and never
 // beyond the entries the FAT can hold (padding entries are not clusters).
+// FIO-SAVE-L1-B-R1 (RV02): never a number that is a reserved FAT value
+// (0xFFF0.. on FAT16, 0x0FFFFFF0.. on FAT32): a link to such a cluster could not
+// be told apart from the reserved value, so the allocator never uses it and
+// the checked traversal rejects it consistently (only FAT16 volumes with more
+// than 65518 clusters lose up to 6 clusters).
 static void fatfs_set_cluster_limit(struct fatfs *fs, uint32 count_of_clusters)
 {
     uint32 per_sector = (fs->fat_type == FAT_TYPE_16) ? 256 : 128;
     uint32 fat_entries = fs->fat_sectors * per_sector;
     uint32 max = count_of_clusters + 1;
+    uint32 reserved_first = (fs->fat_type == FAT_TYPE_16) ? 0xFFF0 : 0x0FFFFFF0;
 
     if (fat_entries == 0 || fs->fat_sectors > 0xFFFFFFFF / per_sector)
         max = 0;
     else if (max > fat_entries - 1)
         max = fat_entries - 1;
+
+    if (max >= reserved_first)
+        max = reserved_first - 1;
 
     _fatfs_limit_fs = fs;
     _fatfs_limit_max = max;
@@ -149,6 +806,9 @@ int fatfs_init(struct fatfs *fs)
     // FIO-S1.3-B: no valid cluster range until the volume has been validated
     // (fatfs_fat_init clears it)
     fatfs_fat_init(fs);
+
+    // FIO-SAVE-L1 (R27): no geometry is reported until this init succeeds
+    fatfs_geometry_invalidate();
 
     // Make sure we have a read function (write function is optional)
     if (!fs->disk_io.read_media)
@@ -193,6 +853,11 @@ int fatfs_init(struct fatfs *fs)
                 valid_partition = 1;
         break;
     }
+
+    // FIO-SAVE-L1 (R15): partition entry 1 as read (for the geometry snapshot)
+    _fatfs_geom_part_type = fs->currentsector.sector[PARTITION1_TYPECODE_LOCATION];
+    _fatfs_geom_part_lba = GET_32BIT_WORD(fs->currentsector.sector, PARTITION1_LBA_BEGIN_LOCATION);
+    _fatfs_geom_part_count = GET_32BIT_WORD(fs->currentsector.sector, PARTITION1_LBA_BEGIN_LOCATION + 4);
 
     // Read LBA Begin for the file system
     if (valid_partition)
@@ -283,6 +948,7 @@ int fatfs_init(struct fatfs *fs)
             // FIO-S1.3-B: FAT16 always mirrors all copies
             fs->num_of_fats = num_of_fats;
             fatfs_set_cluster_limit(fs, count_of_clusters);
+            _fatfs_geometry_capture(fs, reserved_sectors, num_of_fats, total_sectors, count_of_clusters);
             return FAT_INIT_OK;
         }
         else
@@ -311,6 +977,7 @@ int fatfs_init(struct fatfs *fs)
                 fs->num_of_fats = num_of_fats;
 
             fatfs_set_cluster_limit(fs, count_of_clusters);
+            _fatfs_geometry_capture(fs, reserved_sectors, num_of_fats, total_sectors, count_of_clusters);
             return FAT_INIT_OK;
         }
     }
@@ -547,154 +1214,18 @@ uint32 fatfs_get_root_cluster(struct fatfs *fs)
     // NOTE: On FAT16 this will be 0 which has a special meaning...
     return fs->rootdir_first_cluster;
 }
-//-------------------------------------------------------------
-// fatfs_get_file_entry: Find the file entry for a filename
-//-------------------------------------------------------------
-// FIO-S1.3-E (W05): 1 if the 8.3 name of 'entry' matches 'name_to_find'
-static int fatfs_sfn_name_matches(STRUCT_PACKED_VOLATILE struct fat_dir_entry *entry, char *name_to_find)
-{
-    char short_filename[13];
-    int dotRequired = 0;
-    uint8 i;
-
-    memset(short_filename, 0, sizeof(short_filename));
-
-    // Copy name to string
-    for (i=0; i<8; i++)
-        short_filename[i] = entry->Name[i];
-
-    // Extension
-    for (i=8; i<11; i++)
-    {
-        short_filename[i+1] = entry->Name[i];
-        if (entry->Name[i] != ' ')
-            dotRequired = 1;
-    }
-
-    // Dot only required if extension present
-    if (dotRequired)
-    {
-        // If not . or .. entry
-        if (short_filename[0]!='.')
-            short_filename[8] = '.';
-        else
-            short_filename[8] = ' ';
-    }
-    else
-        short_filename[8] = ' ';
-
-    return fatfs_compare_names(short_filename, name_to_find);
-}
-
+//-----------------------------------------------------------------------------
+// fatfs_get_file_entry: Find the file entry for a filename (compatibility
+// wrapper). FIO-SAVE-L1: a complete-directory LEGACY_READ lookup; returns 1
+// only for exactly one match. Read and chain errors are recorded in the I/O
+// error count; ambiguity is reported as "not found" here - the library itself
+// uses fatfs_lookup_entry, which reports it.
+//-----------------------------------------------------------------------------
 uint32 fatfs_get_file_entry(struct fatfs *fs, uint32 Cluster, char *name_to_find, STRUCT_PACKED_VOLATILE struct fat_dir_entry *sfEntry)
 {
-    uint8 item=0;
-    uint16 recordoffset = 0;
-    uint8 i=0;
-    int x=0;
-    char *long_filename = NULL;
-    char short_filename[13];
-    struct lfn_cache lfn;
-    int dotRequired = 0;
-    STRUCT_PACKED_VOLATILE struct fat_dir_entry *directoryEntry;
+    int err;
 
-    fatfs_lfn_cache_init(&lfn, 1);
-
-    // Main cluster following loop
-    while (1)
-    {
-        // Read sector
-        if (fatfs_sector_reader(fs, Cluster, x++, 0)) // If sector read was successfull
-        {
-            // Analyse Sector
-            for (item = 0; item < FAT_DIR_ENTRIES_PER_SECTOR; item++)
-            {
-                // Create the multiplier for sector access
-                recordoffset = FAT_DIR_ENTRY_SIZE * item;
-
-                // Overlay directory entry over buffer
-                directoryEntry = (struct fat_dir_entry*)(fs->currentsector.sector+recordoffset);
-
-#if FATFS_INC_LFN_SUPPORT
-                // Long File Name Text Found
-                if (fatfs_entry_lfn_text(directoryEntry) )
-                    fatfs_lfn_cache_entry(&lfn, fs->currentsector.sector+recordoffset);
-
-                // If Invalid record found delete any long file name information collated
-                else if (fatfs_entry_lfn_invalid(directoryEntry) )
-                    fatfs_lfn_cache_init(&lfn, 0);
-
-                // Normal SFN Entry and Long text exists
-                else if (fatfs_entry_lfn_exists(&lfn, directoryEntry) )
-                {
-                    long_filename = fatfs_lfn_cache_get(&lfn);
-
-                    // Compare names to see if they match
-                    if (fatfs_compare_names(long_filename, name_to_find))
-                    {
-                        memcpy((uint8*)sfEntry,(uint8*)directoryEntry,sizeof(struct fat_dir_entry));
-                        return 1;
-                    }
-
-                    fatfs_lfn_cache_init(&lfn, 0);
-
-                    // FIO-S1.3-E (W05): an entry with a long name is also found by
-                    // its short name (FAT convention); this keeps a file reachable
-                    // after its long-name entries were only partly removed
-                    if (fatfs_sfn_name_matches(directoryEntry, name_to_find))
-                    {
-                        memcpy((uint8*)sfEntry,(uint8*)directoryEntry,sizeof(struct fat_dir_entry));
-                        return 1;
-                    }
-                }
-                else
-#endif
-                // Normal Entry, only 8.3 Text
-                if (fatfs_entry_sfn_only(directoryEntry) )
-                {
-                    memset(short_filename, 0, sizeof(short_filename));
-
-                    // Copy name to string
-                    for (i=0; i<8; i++)
-                        short_filename[i] = directoryEntry->Name[i];
-
-                    // Extension
-                    dotRequired = 0;
-                    for (i=8; i<11; i++)
-                    {
-                        short_filename[i+1] = directoryEntry->Name[i];
-                        if (directoryEntry->Name[i] != ' ')
-                            dotRequired = 1;
-                    }
-
-                    // Dot only required if extension present
-                    if (dotRequired)
-                    {
-                        // If not . or .. entry
-                        if (short_filename[0]!='.')
-                            short_filename[8] = '.';
-                        else
-                            short_filename[8] = ' ';
-                    }
-                    else
-                        short_filename[8] = ' ';
-
-                    // Compare names to see if they match
-                    if (fatfs_compare_names(short_filename, name_to_find))
-                    {
-                        memcpy((uint8*)sfEntry,(uint8*)directoryEntry,sizeof(struct fat_dir_entry));
-                        return 1;
-                    }
-
-                    fatfs_lfn_cache_init(&lfn, 0);
-                }
-            } // End of if
-        }
-        else
-            break;
-    } // End of while loop
-
-    return 0;
+    return fatfs_lookup_entry(fs, Cluster, name_to_find, FATFS_LOOKUP_LEGACY_READ, sfEntry, NULL, &err) == 1;
 }
 //-------------------------------------------------------------
 // fatfs_sfn_exists: Check if a short filename exists.
@@ -703,49 +1234,14 @@ uint32 fatfs_get_file_entry(struct fatfs *fs, uint32 Cluster, char *name_to_find
 #if FATFS_INC_WRITE_SUPPORT
 int fatfs_sfn_exists(struct fatfs *fs, uint32 Cluster, char *shortname)
 {
-    uint8 item=0;
-    uint16 recordoffset = 0;
-    int x=0;
-    STRUCT_PACKED_VOLATILE struct fat_dir_entry *directoryEntry;
+    // FIO-SAVE-L1 (D5/R30/R32): every occupied short name participates
+    // (hidden, system, volume label, non-ASCII), and so does a valid ASCII long
+    // name equal to the display form; errors are recorded in the I/O error count
+    int used = 0;
 
-    // Main cluster following loop
-    while (1)
-    {
-        // Read sector
-        if (fatfs_sector_reader(fs, Cluster, x++, 0)) // If sector read was successfull
-        {
-            // Analyse Sector
-            for (item = 0; item < FAT_DIR_ENTRIES_PER_SECTOR; item++)
-            {
-                // Create the multiplier for sector access
-                recordoffset = FAT_DIR_ENTRY_SIZE * item;
-
-                // Overlay directory entry over buffer
-                directoryEntry = (struct fat_dir_entry*)(fs->currentsector.sector+recordoffset);
-
-#if FATFS_INC_LFN_SUPPORT
-                // Long File Name Text Found
-                if (fatfs_entry_lfn_text(directoryEntry) )
-                    ;
-
-                // If Invalid record found delete any long file name information collated
-                else if (fatfs_entry_lfn_invalid(directoryEntry) )
-                    ;
-                else
-#endif
-                // Normal Entry, only 8.3 Text
-                if (fatfs_entry_sfn_only(directoryEntry) )
-                {
-                    if (strncmp((const char*)directoryEntry->Name, shortname, 11)==0)
-                        return 1;
-                }
-            } // End of if
-        }
-        else
-            break;
-    } // End of while loop
-
-    return 0;
+    if (!fatfs_sfn_occupancy(fs, Cluster, shortname, &used, NULL))
+        return 0;
+    return used;
 }
 #endif
 //-------------------------------------------------------------
@@ -819,10 +1315,10 @@ int fatfs_update_file_length(struct fatfs *fs, uint32 Cluster, char *shortname, 
     while (1)
     {
         // Read sector
-        if (fatfs_sector_reader(fs, Cluster, x++, 0)) // If sector read was successfull
+        if (fatfs_dir_sector(fs, Cluster, (uint32)(x++))) // If sector read was successfull
         {
             // Analyse Sector
-            for (item = 0; item < FAT_DIR_ENTRIES_PER_SECTOR; item++)
+            for (item = 0; item < fatfs_dir_slots(fs, Cluster, (uint32)(x - 1)); item++)
             {
                 // Create the multiplier for sector access
                 recordoffset = FAT_DIR_ENTRY_SIZE * item;
@@ -895,10 +1391,10 @@ int fatfs_update_file_entry(struct fatfs *fs, uint32 Cluster, char *shortname, u
     while (1)
     {
         // Read sector
-        if (fatfs_sector_reader(fs, Cluster, x++, 0)) // If sector read was successfull
+        if (fatfs_dir_sector(fs, Cluster, (uint32)(x++))) // If sector read was successfull
         {
             // Analyse Sector
-            for (item = 0; item < FAT_DIR_ENTRIES_PER_SECTOR; item++)
+            for (item = 0; item < fatfs_dir_slots(fs, Cluster, (uint32)(x - 1)); item++)
             {
                 // Create the multiplier for sector access
                 recordoffset = FAT_DIR_ENTRY_SIZE * item;
@@ -1005,10 +1501,10 @@ int fatfs_mark_file_deleted(struct fatfs *fs, uint32 Cluster, char *shortname)
     while (1)
     {
         // Read sector
-        if (fatfs_sector_reader(fs, Cluster, x++, 0)) // If sector read was successfull
+        if (fatfs_dir_sector(fs, Cluster, (uint32)(x++))) // If sector read was successfull
         {
             // Analyse Sector
-            for (item = 0; item < FAT_DIR_ENTRIES_PER_SECTOR; item++)
+            for (item = 0; item < fatfs_dir_slots(fs, Cluster, (uint32)(x - 1)); item++)
             {
                 // Create the multiplier for sector access
                 recordoffset = FAT_DIR_ENTRY_SIZE * item;
@@ -1084,7 +1580,7 @@ int fatfs_mark_file_deleted(struct fatfs *fs, uint32 Cluster, char *shortname)
                             if (run_sector[i] == sfn_sector || (i > 0 && run_sector[i] == run_sector[i - 1]))
                                 continue;
 
-                            if (!fatfs_sector_reader(fs, Cluster, run_sector[i], 0))
+                            if (!fatfs_dir_sector(fs, Cluster, run_sector[i]))
                                 return 0;
                             for (j = i; j < lfn_count && run_sector[j] == run_sector[i]; j++)
                                 fs->currentsector.sector[FAT_DIR_ENTRY_SIZE * run_item[j]] = FILE_HEADER_DELETED;
@@ -1096,7 +1592,7 @@ int fatfs_mark_file_deleted(struct fatfs *fs, uint32 Cluster, char *shortname)
                         }
 
                         // 2. The SFN sector (reloaded if another sector was written)
-                        if (!fatfs_sector_reader(fs, Cluster, sfn_sector, 0))
+                        if (!fatfs_dir_sector(fs, Cluster, sfn_sector))
                             return 0;
                         for (i = 0; i < lfn_count; i++)
                             if (run_sector[i] == sfn_sector)
@@ -1168,10 +1664,10 @@ int fatfs_list_directory_next(struct fatfs *fs, struct fs_dir_list_status *dirls
     while (1)
     {
         // If data read OK
-        if (fatfs_sector_reader(fs, dirls->cluster, dirls->sector, 0))
+        if (fatfs_dir_sector(fs, dirls->cluster, dirls->sector))
         {
             // Maximum of 16 directory entries
-            for (item = dirls->offset; item < FAT_DIR_ENTRIES_PER_SECTOR; item++)
+            for (item = dirls->offset; item < fatfs_dir_slots(fs, dirls->cluster, dirls->sector); item++)
             {
                 // Increase directory offset
                 recordoffset = FAT_DIR_ENTRY_SIZE * item;
