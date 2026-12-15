@@ -592,6 +592,68 @@ int fatfs_find_blank_cluster(struct fatfs *fs, uint32 start_cluster, uint32 *fre
 }
 #endif
 //-----------------------------------------------------------------------------
+// FAT-DIRGROW: fatfs_find_blank_clusters: one bounded pass over the valid
+// cluster range 2 .. fatfs_max_cluster(), starting at start_cluster and
+// wrapping (the order of fatfs_find_blank_cluster). Counts free entries up to
+// 'want' and stores the first 'out_len' of them in 'out' (distinct by
+// construction: every cluster number is visited once). Returns the count
+// (0 .. want), or -1 on a FAT read failure (recorded in the I/O error count).
+// Reads only (a FAT window load may write back a window that was already
+// dirty).
+//-----------------------------------------------------------------------------
+#if FATFS_INC_WRITE_SUPPORT
+int fatfs_find_blank_clusters(struct fatfs *fs, uint32 start_cluster, uint32 want, uint32 *out, uint32 out_len)
+{
+    uint32 fat_sector_offset, position;
+    uint32 nextcluster;
+    uint32 max = fatfs_max_cluster(fs);
+    uint32 first = (start_cluster < 2 || start_cluster > max) ? 2 : start_cluster;
+    uint32 current_cluster = first;
+    uint32 scanned;
+    uint32 found = 0;
+    struct fat_buffer *pbuf;
+
+    if (want == 0)
+        return 0;
+    if (max < 2)
+        return 0;
+
+    for (scanned = 0; scanned <= max - 2 && found < want; scanned++)
+    {
+        if (fs->fat_type == FAT_TYPE_16)
+            fat_sector_offset = current_cluster / 256;
+        else
+            fat_sector_offset = current_cluster / 128;
+
+        pbuf = fatfs_fat_read_sector(fs, fs->fat_begin_lba+fat_sector_offset);
+        if (!pbuf)
+            return -1;
+
+        if (fs->fat_type == FAT_TYPE_16)
+        {
+            position = (current_cluster - (fat_sector_offset * 256)) * 2;
+            nextcluster = FAT16_GET_16BIT_WORD(pbuf, (uint16)position);
+        }
+        else
+        {
+            position = (current_cluster - (fat_sector_offset * 128)) * 4;
+            nextcluster = FAT32_GET_32BIT_WORD(pbuf, (uint16)position) & 0x0FFFFFFF;
+        }
+
+        if (nextcluster == 0x0)
+        {
+            if (out && found < out_len)
+                out[found] = current_cluster;
+            found++;
+        }
+
+        current_cluster = (current_cluster >= max) ? 2 : current_cluster + 1;
+    }
+
+    return (int)found;
+}
+#endif
+//-----------------------------------------------------------------------------
 // fatfs_fat_set_cluster: Set a cluster link in the chain. NOTE: Immediate
 // write (slow).
 //-----------------------------------------------------------------------------
@@ -742,6 +804,129 @@ int fatfs_fat_add_cluster_to_chain(struct fatfs *fs, uint32 start_cluster, uint3
     }
 
     return 1;
+}
+#endif
+//-----------------------------------------------------------------------------
+// FAT-DIRGROW: fatfs_fat_link_new_run: attach the new clusters c[0..n-1] (free,
+// already initialised) to the end of a chain whose last cluster is 'tail'.
+// Order in the cached FAT (FIO-S1.3-C generalised): c[n-1] = end of chain,
+// then c[k] -> c[k+1] for k = n-2 .. 0, then tail -> c[0] last. Before each
+// link whose two entries are in different FAT sectors the cache is written
+// back (fatfs_fat_persist_before_link), so the medium never holds a link to a
+// FAT entry that is still free (single-sector ordering assumption of S1.3-C;
+// no guarantee under torn sector writes or arbitrary power loss).
+//
+// Returns 1 when the run is attached. Returns 0 with the run NOT attached: the
+// primary failure is stored in *primary (captured before any cleanup), and
+// the clusters already set are released head-first (unbuild below). A failed
+// fatfs_fat_set_cluster never modifies its entry, so the tail is unchanged.
+//-----------------------------------------------------------------------------
+#if FATFS_INC_WRITE_SUPPORT
+static int _fatfs_fat_is_eoc(struct fatfs *fs, uint32 v)
+{
+    if (fs->fat_type == FAT_TYPE_16)
+        return v >= 0xFFF8;
+    return v >= 0x0FFFFFF8;
+}
+
+// Release the unattached run c[head .. n-1] (c[head] is not referenced by any
+// FAT entry; c[j] references c[j+1]). Head first: an entry is released only
+// after every entry that may reference it has been released, and across FAT
+// sectors only after that release has been written to every maintained FAT
+// copy. Stops at the first cleanup failure (recorded for
+// fl_last_rollback_error):
+//  - a failed set leaves c[j] unchanged (still allocated, referencing c[j+1]);
+//  - a successful set followed by a failed write-back leaves c[j] free in the
+//    cache, with its state on the medium uncertain (maintained copies may
+//    differ); c[j+1 .. n-1] are then NOT released.
+// Retained clusters stay a consistent, unreferenced chain ending in an
+// end-of-chain mark (lost clusters at worst, never a link to a free entry).
+static void _fatfs_unbuild_run(struct fatfs *fs, const uint32 *c, uint32 head, uint32 n)
+{
+    uint32 j;
+
+    for (j = head; j < n; j++)
+    {
+        uint32 io = fatfs_io_error_count();
+
+        if (!fatfs_fat_set_cluster(fs, c[j], 0x00000000))
+        {
+            fatfs_cleanup_failure_note(io);
+            return;
+        }
+
+        if (j + 1 < n)
+        {
+            io = fatfs_io_error_count();
+            if (!fatfs_fat_persist_before_link(fs, c[j], c[j + 1]))
+            {
+                fatfs_cleanup_failure_note(io);
+                return;
+            }
+        }
+    }
+}
+
+int fatfs_fat_link_new_run(struct fatfs *fs, uint32 tail, const uint32 *c, uint32 n, int *primary)
+{
+    uint32 io = fatfs_io_error_count();
+    uint32 v;
+    uint32 built = 0;
+    uint32 k;
+    int logical = FATFS_ERR_CHAIN;
+
+    *primary = 0;
+
+    if (n == 0)
+        return 1;
+
+    // Prechecks (reads only, nothing changed on failure): the tail must still
+    // be the end of its chain and every new cluster must still be free
+    if (!fatfs_fat_get_raw(fs, tail, &v))
+        goto fail;
+    if (!_fatfs_fat_is_eoc(fs, v))
+    {
+        fatfs_io_error_note(FATFS_ERR_CHAIN);
+        goto fail;
+    }
+    for (k = 0; k < n; k++)
+    {
+        if (!fatfs_fat_get_raw(fs, c[k], &v))
+            goto fail;
+        if (v != 0)
+        {
+            fatfs_io_error_note(FATFS_ERR_CHAIN);
+            goto fail;
+        }
+    }
+
+    // Build the run from its end: c[n-1] = EOC, then c[k] -> c[k+1]
+    for (k = n; k-- > 0; )
+    {
+        if (k + 1 < n && !fatfs_fat_persist_before_link(fs, c[k], c[k + 1]))
+            goto fail;
+        if (!fatfs_fat_set_cluster(fs, c[k], (k + 1 < n) ? c[k + 1] : FAT32_LAST_CLUSTER))
+            goto fail;
+        built++;
+    }
+
+    // Attach: the run must be on the medium before the tail link (other sector)
+    if (!fatfs_fat_persist_before_link(fs, tail, c[0]))
+        goto fail;
+    if (!fatfs_fat_set_cluster(fs, tail, c[0]))
+        goto fail;
+
+    return 1;
+
+fail:
+    // Primary failure first, before any cleanup can record another error
+    *primary = (fatfs_io_error_count() != io) ? fatfs_io_error_last() : logical;
+
+    // c[n-built .. n-1] are set; c[n-built] is the head of the unattached run
+    if (built > 0)
+        _fatfs_unbuild_run(fs, c, n - built, n);
+
+    return 0;
 }
 #endif
 //-----------------------------------------------------------------------------

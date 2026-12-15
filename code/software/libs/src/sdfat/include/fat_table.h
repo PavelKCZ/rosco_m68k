@@ -18,6 +18,12 @@ int     fatfs_fsinfo_invalidate(struct fatfs *fs);      // FIO-S1.3-E
 int     fatfs_find_blank_cluster(struct fatfs *fs, uint32 start_cluster, uint32 *free_cluster);
 int     fatfs_fat_set_cluster(struct fatfs *fs, uint32 cluster, uint32 next_cluster);
 int     fatfs_fat_add_cluster_to_chain(struct fatfs *fs, uint32 start_cluster, uint32 newEntry);
+// FAT-DIRGROW: up to 'want' free clusters in one bounded pass (count, or -1)
+int     fatfs_find_blank_clusters(struct fatfs *fs, uint32 start_cluster, uint32 want, uint32 *out, uint32 out_len);
+// FAT-DIRGROW: attach initialised free clusters c[0..n-1] after 'tail';
+// on failure the run is not attached, *primary holds the primary error and
+// the clusters already set are released head-first
+int     fatfs_fat_link_new_run(struct fatfs *fs, uint32 tail, const uint32 *c, uint32 n, int *primary);
 int     fatfs_free_cluster_chain(struct fatfs *fs, uint32 start_cluster);
 uint32  fatfs_count_free_clusters(struct fatfs *fs);
 

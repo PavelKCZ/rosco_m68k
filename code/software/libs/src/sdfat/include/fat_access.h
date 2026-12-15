@@ -149,6 +149,7 @@ void    fatfs_cleanup_failure_reset(void);
 
 // FIO-SAVE-L1: library error codes used below fat_filelib (equal to FL_ERR_*)
 #define FATFS_ERR_READ                  10
+#define FATFS_ERR_WRITE                 11  // FAT-DIRGROW (= FL_ERR_WRITE)
 #define FATFS_ERR_NO_SPACE              12
 #define FATFS_ERR_DIR_FULL              13
 #define FATFS_ERR_CHAIN                 14
@@ -174,6 +175,10 @@ void    fatfs_cleanup_failure_reset(void);
 int     fatfs_dir_sector(struct fatfs *fs, uint32 cluster, uint32 offset);
 // Number of valid 32-byte slots in that sector (FAT16 root: declared entry count)
 int     fatfs_dir_slots(struct fatfs *fs, uint32 cluster, uint32 offset);
+// FAT-DIRGROW: cluster at chain index 'idx' of the directory chain starting at
+// 'start' through the same checked walk (cycle and link checks): 1 = found,
+// 0 = the chain ends before idx, -1 = error recorded in the I/O error count
+int     fatfs_dir_chain_cluster(struct fatfs *fs, uint32 start, uint32 idx, uint32 *out);
 
 // FIO-SAVE-L1 (R14/R25): complete-directory lookup. Returns 1 for exactly one
 // match (copied to sfEntry; *legacy = 1 if it matched only through the

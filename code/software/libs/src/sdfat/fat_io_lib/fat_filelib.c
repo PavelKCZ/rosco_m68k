@@ -367,9 +367,11 @@ static int _create_directory(char *path)
     }
 
     // FIO-S1.3-E (W20): a full FAT16 fixed root is detected before any cluster
-    // is allocated for the new directory
+    // is allocated for the new directory. FAT-DIRGROW (OD-DG-3): the preflight
+    // also requires the parent's growth clusters plus the child's cluster
+    // (extra_clusters = 1), also when the parent needs no growth (N = 0)
     io = fatfs_io_error_count();
-    if (!fatfs_dir_entry_space(&_fs, file->parentcluster, (char*)file->filename))
+    if (!fatfs_dir_entry_space(&_fs, file->parentcluster, (char*)file->filename, 1))
     {
         _free_file(file);
         FL_SET_ERROR(_fl_error_since(io, fatfs_dir_space_reason()));
@@ -414,7 +416,10 @@ static int _create_directory(char *path)
     io = fatfs_io_error_count();
     if (!fatfs_add_file_entry(&_fs, file->parentcluster, (char*)file->filename, (char*)file->shortfilename, file->startcluster, 0, 1))
     {
-        err = _fl_error_since(io, FL_ERR_DIR_FULL);
+        // FAT-DIRGROW (F-DG-03/F-DG-07): the primary error captured before any
+        // cleanup; otherwise the media error or the logical space reason
+        err = fatfs_dir_primary_error() ? fatfs_dir_primary_error()
+                                        : _fl_error_since(io, fatfs_dir_space_reason());
 
         // FIO-S1.3-D: after a media failure the entry may still have reached
         // the medium (uncertain write completion). The directory cluster is
@@ -742,7 +747,9 @@ static FL_FILE* _create_file(const char *filename)
 
     // FIO-SAVE-L1 (R33/D13): read-only directory-space preflight
     io = fatfs_io_error_count();
-    if (!fatfs_dir_entry_space(&_fs, file->parentcluster, (char*)file->filename))
+    // FAT-DIRGROW: a new empty file allocates no cluster in this operation
+    // (extra_clusters = 0); the parent's growth clusters are counted
+    if (!fatfs_dir_entry_space(&_fs, file->parentcluster, (char*)file->filename, 0))
     {
         _free_file(file);
         FL_SET_ERROR(_fl_error_since(io, fatfs_dir_space_reason()));
@@ -753,7 +760,9 @@ static FL_FILE* _create_file(const char *filename)
     io = fatfs_io_error_count();
     if (!fatfs_add_file_entry(&_fs, file->parentcluster, (char*)file->filename, (char*)file->shortfilename, file->startcluster, 0, 0))
     {
-        err = _fl_error_since(io, fatfs_dir_space_reason());
+        // FAT-DIRGROW (F-DG-07): the primary error captured before any cleanup
+        err = fatfs_dir_primary_error() ? fatfs_dir_primary_error()
+                                        : _fl_error_since(io, fatfs_dir_space_reason());
         _free_file(file);
         FL_SET_ERROR(err);
         return NULL;

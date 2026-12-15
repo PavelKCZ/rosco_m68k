@@ -120,6 +120,9 @@ int                 fl_attach_media(fn_diskio_read rd, fn_diskio_write wr);
 void                fl_shutdown(void);
 
 // Standard API
+// FAT-DIRGROW (ZW-3): creation through fl_fopen uses the same directory-space
+// checks as fl_fcreate, but fl_fopen has no guard against unwritten FAT
+// changes of open files; its read-only steps may write those back.
 void*               fl_fopen(const char *path, const char *modifiers);
 int                 fl_fclose(void *file);   // FIO-S1.3-A: was void; 0 = success, -1 = failure
 int                 fl_fflush(void *file);
@@ -148,6 +151,13 @@ int                 fl_closedir(FL_DIR* dir);
 
 // Extensions
 void                fl_listdirectory(const char *path);
+// FAT-DIRGROW (ZW-4): fl_createdirectory refuses FL_ERR_DIR_FULL (the parent
+// cannot hold the entry: full FAT16 fixed root, or the 65536-slot directory
+// bound) and FL_ERR_NO_SPACE (fewer free clusters than the parent's growth
+// plus the new directory's cluster) before any write of its own. It has no
+// guard against unwritten FAT changes of open files: its read-only steps may
+// write those back (no zero-write guarantee; use fl_fcreate semantics for
+// that). Long names that need several new parent clusters are supported.
 int                 fl_createdirectory(const char *path);
 int                 fl_is_dir(const char *path);
 
@@ -198,7 +208,9 @@ struct fl_lookup_result
 // FL_ERR_ARG, FL_ERR_BUSY (also: unwritten FAT changes are pending),
 // FL_ERR_NO_HANDLE, FL_ERR_NOT_FOUND, FL_ERR_NOT_DIR, FL_ERR_NAME, FL_ERR_EXISTS
 // (any attributes), FL_ERR_AMBIGUOUS, FL_ERR_READ, FL_ERR_CHAIN,
-// FL_ERR_DIR_FULL, FL_ERR_NO_SPACE (directory cannot grow). Later failures
+// FL_ERR_DIR_FULL, FL_ERR_NO_SPACE (directory cannot hold or grow to hold the
+// entry; FAT-DIRGROW: the complete multi-cluster requirement of long names
+// and the 65536-slot directory bound are checked before any write). Later failures
 // (FL_ERR_WRITE, ...) follow the S1.3 contracts and may leave metadata changes.
 // Assumes serialized access (one thread, no interrupt use, medium unchanged).
 void*               fl_fcreate(const char *path);

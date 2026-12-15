@@ -340,6 +340,12 @@ static int _fatfs_dir_chain(struct fatfs *fs, uint32 start, uint32 idx, uint32 *
     return 1;
 }
 
+// FAT-DIRGROW: exported form of the checked chain walk (see fat_access.h)
+int fatfs_dir_chain_cluster(struct fatfs *fs, uint32 start, uint32 idx, uint32 *out)
+{
+    return _fatfs_dir_chain(fs, start, idx, out);
+}
+
 int fatfs_dir_slots(struct fatfs *fs, uint32 cluster, uint32 offset)
 {
     if (fs->fat_type == FAT_TYPE_16 && cluster == 0)
