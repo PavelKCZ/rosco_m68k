@@ -7,19 +7,36 @@ enum terminal_key {
     KEY_NONE = 256, KEY_LEFT, KEY_RIGHT, KEY_UP, KEY_DOWN,
     KEY_HOME, KEY_END, KEY_BACKSPACE, KEY_DELETE, KEY_QUIT, KEY_ENTER,
     /* O2: Ctrl-O (0x0F) and Ctrl-U (0x15) in the input state. */
-    KEY_OPEN, KEY_CLEAR
+    KEY_OPEN, KEY_CLEAR,
+    /* FIO-SAVE I3: Ctrl-S (0x13) and Ctrl-W (0x17) in the input state. */
+    KEY_SAVE, KEY_SAVE_AS
 };
 
 enum terminal_input_result {
     TERMINAL_INPUT_ERROR = -1,
     TERMINAL_INPUT_EMPTY = 0,
     TERMINAL_INPUT_PROGRESS = 1,
-    TERMINAL_INPUT_EVENT = 2
+    TERMINAL_INPUT_EVENT = 2,
+    /* FIO-SAVE I4: the software RX FIFO overflowed (see terminal_overrun_*) */
+    TERMINAL_INPUT_OVERRUN = 3
 };
 
 /* Call close even after open fails. No Unix file descriptors are used. */
 int terminal_open(void);
 int terminal_close(int failed);
+/* FIO-SAVE I3: close with a caller-supplied exit text (NULL = the historical
+ * texts of terminal_close). A failed terminal restore always reports
+ * "Kilo68k: terminal restore FAILED" instead. */
+int terminal_close_text(int failed, const char *text);
+/* FIO-SAVE I4: recoverable software RX FIFO overflow. When the 512-byte FIFO
+ * is full and another byte arrives, the queued input and any partial escape
+ * sequence are dropped, the parser enters HOLD and an overrun is pending.
+ * While pending, every input call returns TERMINAL_INPUT_OVERRUN (no key).
+ * Overflows while the parser is already in HOLD are counted but raise no new
+ * event (coalescing); detection re-arms when HOLD ends after an idle gap.
+ * This is not a transport error. DUART overruns remain undetectable. */
+int terminal_overrun_pending(void);
+void terminal_overrun_ack(void);
 /* All input operations require a valid non-NULL key pointer. They consume
  * at most one byte, preferring FIFO data. Only EVENT sets a key; all other
  * results set KEY_NONE. ERROR latches transport failure until a new open.
@@ -39,7 +56,8 @@ enum terminal_input_result terminal_poll_input(int *key);
  * Printable ASCII is returned as its byte value; other keys are above 255. */
 int terminal_read_key(int *key);
 /* Sends single-byte segments while polling RX into a 512-byte FIFO.
- * Overflow is fatal. Restores timed raw mode even after output errors.
+ * FIO-SAVE I4: an overflow is recoverable (see terminal_overrun_pending).
+ * Restores timed raw mode even after output errors.
  * A zero count is a no-op on a healthy open transport. */
 int terminal_write(const char *data, unsigned int count);
 /* Bounded nonblocking RX during frame construction or between batch inputs,

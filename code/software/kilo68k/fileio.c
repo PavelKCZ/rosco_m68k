@@ -10,9 +10,11 @@
  *   and a short count (possibly 0) when a sector read fails. There is no
  *   error flag, so completeness is checked against the size from the
  *   directory entry.
- * - SFN-only entries whose extension has fewer than three characters only
- *   match a name padded with spaces to three extension characters; the SD
- *   menu retries with such a name, and so does this module.
+ * - FIO-SAVE I1 (OD-R1-3): the path is classified with fl_lookup using the
+ *   read-only LEGACY_READ policy before it is opened. With the L1 library an
+ *   SFN-only entry such as FOO.C matches "/FOO.C" through its display form,
+ *   so the former padded-name retry is removed: it could bypass the
+ *   fail-closed ambiguity rule (OD-L1-2, S1-R2 finding F-1).
  */
 #include <stddef.h>
 #include <sdfat.h>
@@ -20,7 +22,8 @@
 
 static char staging[EDITOR_CAPACITY];
 static unsigned char chunk[FIO_CHUNK_BYTES];
-static char path_buffer[FIO_PATH_MAX + 3U];
+static char path_buffer[FIO_PATH_MAX + 1U];
+typedef char fio_path_max_matches_docid[(FIO_PATH_MAX == DOC_NAME_MAX) ? 1 : -1];
 static SDCard card;
 static uint32_t crc_table[256];
 static int crc_ready;
@@ -47,7 +50,9 @@ uint32_t fio_crc32(uint32_t crc, const void *data, uint32_t length) {
 
 /* Read-only media callback; SD_FAT_initialize's callbacks are static and
  * always include a write callback, so the mount is done here instead. */
-static int media_read(uint32 sector, uint8 *buffer, uint32 sector_count) {
+SDCard *fio_card(void) { return &card; }
+
+int fio_media_read(uint32 sector, uint8 *buffer, uint32 sector_count) {
     uint32 i;
     for (i = 0; i < sector_count; ++i) {
         if (!SD_read_block(&card, sector + i, buffer)) return 0;
@@ -63,7 +68,7 @@ enum fio_error fio_mount(void) {
     mounted = 0;
     if (!SD_check_support()) return FIO_ERR_NO_SD_SUPPORT;
     if (SD_initialize(&card) != SD_INIT_OK) return FIO_ERR_SD_INIT;
-    if (fl_attach_media(media_read, NULL) != FAT_INIT_OK) return FIO_ERR_MOUNT;
+    if (fl_attach_media(fio_media_read, NULL) != FAT_INIT_OK) return FIO_ERR_MOUNT;
     mounted = 1;
     return FIO_OK;
 }
@@ -76,7 +81,8 @@ int fio_mounted(void) { return mounted; }
  * cached mount; content errors keep it. */
 static int keeps_mount(enum fio_error error) {
     return error == FIO_OK || error == FIO_ERR_PATH || error == FIO_ERR_IS_DIRECTORY ||
-           error == FIO_ERR_TOO_LARGE || error == FIO_ERR_BAD_BYTE || error == FIO_ERR_EDITOR;
+           error == FIO_ERR_TOO_LARGE || error == FIO_ERR_BAD_BYTE || error == FIO_ERR_EDITOR ||
+           error == FIO_ERR_AMBIGUOUS || error == FIO_ERR_NOT_DIR;
 }
 
 static void clear_result(struct fio_result *r) {
@@ -86,6 +92,8 @@ static void clear_result(struct fio_result *r) {
     r->error_offset = 0;
     r->error_byte = 0;
     r->padded_name = 0;
+    r->lf_count = r->crlf_count = r->cr_count = 0;
+    r->eol = DOC_EOL_NONE;
 }
 
 static enum fio_error fail(struct fio_result *r, enum fio_error error) {
@@ -109,33 +117,28 @@ static uint32_t copy_path(const char *path) {
     return n;
 }
 
-/* Pad an extension of one or two characters to three with spaces, as the
- * SD menu does; returns 1 if the name was changed. */
-static int pad_extension(uint32_t length) {
-    uint32_t dot = length, i;
-    for (i = length; i > 0; --i) {
-        char c = path_buffer[i - 1U];
-        if (c == '/') break;
-        if (c == '.') { dot = i - 1U; break; }
+/* FIO-SAVE I1: classify with fl_lookup (LEGACY_READ, never writes), then
+ * open read-only. No retry with a modified name. */
+static void *open_file(struct fio_result *r, enum fio_error *error) {
+    struct fl_lookup_result lk;
+    void *file;
+    if (fl_lookup(path_buffer, FL_LOOKUP_LEGACY_READ, &lk) != 0) {
+        switch (fl_last_error()) {
+        case FL_ERR_AMBIGUOUS: *error = FIO_ERR_AMBIGUOUS; break;
+        case FL_ERR_NOT_DIR: *error = FIO_ERR_NOT_DIR; break;
+        case FL_ERR_READ: case FL_ERR_CHAIN: *error = FIO_ERR_READ; break;
+        case FL_ERR_BUSY: *error = FIO_ERR_BUSY; break;
+        case FL_ERR_ARG: *error = FIO_ERR_PATH; break;
+        default: *error = FIO_ERR_NOT_FOUND; break;
+        }
+        return NULL;
     }
-    if (dot == length || dot == 0 || path_buffer[dot - 1U] == '/') return 0;
-    i = length - dot - 1U;
-    if (i < 1U || i > 2U) return 0;
-    while (i++ < 3U) path_buffer[length++] = ' ';
-    path_buffer[length] = '\0';
-    return 1;
-}
-
-static void *open_file(uint32_t length, struct fio_result *r, enum fio_error *error) {
-    void *file = fl_fopen(path_buffer, "r");
-    if (file) return file;
-    if (fl_is_dir(path_buffer)) { *error = FIO_ERR_IS_DIRECTORY; return NULL; }
-    if (pad_extension(length)) {
-        file = fl_fopen(path_buffer, "r");
-        if (file) { r->padded_name = 1; return file; }
-    }
-    *error = FIO_ERR_NOT_FOUND;
-    return NULL;
+    if (lk.kind == FL_LOOKUP_DIR) { *error = FIO_ERR_IS_DIRECTORY; return NULL; }
+    if (lk.kind != FL_LOOKUP_FILE) { *error = FIO_ERR_NOT_FOUND; return NULL; }
+    r->padded_name = (uint8_t)(lk.legacy_match || lk.legacy_parent);
+    file = fl_fopen(path_buffer, "r");
+    if (!file) *error = FIO_ERR_NOT_FOUND;
+    return file;
 }
 
 enum fio_error fio_read_document(const char *path, char *buffer, uint32_t capacity,
@@ -143,6 +146,7 @@ enum fio_error fio_read_document(const char *path, char *buffer, uint32_t capaci
                                  struct fio_result *r) {
     enum fio_error error = FIO_OK;
     uint32_t length, remaining, out = 0, offset = 0, raw_crc = 0;
+    uint32_t lf = 0, crlf = 0, cr = 0;
     int pending_cr = 0;
     long size;
     void *file;
@@ -153,7 +157,7 @@ enum fio_error fio_read_document(const char *path, char *buffer, uint32_t capaci
     length = copy_path(path);
     if (!length) return fail(r, FIO_ERR_PATH);
 
-    file = open_file(length, r, &error);
+    file = open_file(r, &error);
     if (!file) return fail(r, error);
 
     if (fl_fseek(file, 0, SEEK_END) != 0 || (size = fl_ftell(file)) < 0 ||
@@ -174,17 +178,21 @@ enum fio_error fio_read_document(const char *path, char *buffer, uint32_t capaci
     for (remaining = r->raw_size; remaining; ) {
         uint32_t want = remaining < FIO_CHUNK_BYTES ? remaining : FIO_CHUNK_BYTES, i;
         int n = fl_fread(chunk, 1, (int)want, file);
+        int read_err = fl_last_error();       /* captured at once (FIO-SAVE R1 RV-I1I4-05) */
         if (n < 0) { error = FIO_ERR_PREMATURE_EOF; goto close; }
-        if ((uint32_t)n != want) { error = FIO_ERR_SHORT_READ; goto close; }
+        /* a full count with a non-OK error state is inconsistent: a read error */
+        if ((uint32_t)n != want || read_err != FL_OK) { error = FIO_ERR_SHORT_READ; goto close; }
         raw_crc = fio_crc32(raw_crc, chunk, want);
         for (i = 0; i < want; ++i, ++offset) {
             unsigned char c = chunk[i];
             if (pending_cr) {
                 pending_cr = 0;
-                if (c == '\n') continue;    /* second half of CR LF */
+                if (c == '\n') { ++crlf; continue; }   /* second half of CR LF */
+                ++cr;                                  /* the previous CR was lone */
             }
             if (c == '\r') { pending_cr = 1; c = '\n'; }
-            else if (c != '\n' && (c < 0x20U || c > 0x7EU)) {
+            else if (c == '\n') ++lf;
+            else if (c < 0x20U || c > 0x7EU) {
                 r->error_offset = offset;
                 r->error_byte = c;
                 error = FIO_ERR_BAD_BYTE;
@@ -201,6 +209,11 @@ enum fio_error fio_read_document(const char *path, char *buffer, uint32_t capaci
         r->raw_read += want;
         if (service && service(context) < 0) { error = FIO_ERR_SERVICE; goto close; }
     }
+    if (pending_cr) ++cr;                      /* trailing lone CR */
+    r->lf_count = lf;
+    r->crlf_count = crlf;
+    r->cr_count = cr;
+    r->eol = docid_classify(lf, crlf, cr);
     r->doc_size = out;
     r->raw_crc32 = raw_crc;
     r->doc_crc32 = fio_crc32(0, buffer, out);
@@ -251,6 +264,10 @@ const char *fio_error_text(enum fio_error error) {
     case FIO_ERR_PREMATURE_EOF: return "UNEXPECTED EOF";
     case FIO_ERR_SERVICE: return "SERIAL ERROR";
     case FIO_ERR_EDITOR: return "INTERNAL ERROR";
+    case FIO_ERR_AMBIGUOUS: return "AMBIGUOUS NAME";
+    case FIO_ERR_NOT_DIR: return "NOT A DIRECTORY";
+    case FIO_ERR_READ: return "READ ERROR";
+    case FIO_ERR_BUSY: return "CARD BUSY";
     }
     return "UNKNOWN ERROR";
 }

@@ -1,4 +1,5 @@
 /* Terminal lifecycle adapted from Kilo68k M2.1; BSD-2-Clause, see LICENSE. */
+#include <stddef.h>
 #include <termios.h>
 #include "terminal.h"
 #include "d07_diag.h"
@@ -17,6 +18,11 @@ static struct termios saved, timed_raw, polling_raw;
 static unsigned char rx_fifo[RX_CAPACITY];
 static unsigned int rx_head, rx_count;
 static int transport_error, ready;
+/* FIO-SAVE I4: a recoverable software FIFO overflow is pending */
+static int overrun_pending;
+
+int terminal_overrun_pending(void) { return overrun_pending; }
+void terminal_overrun_ack(void) { overrun_pending = 0; }
 
 #ifdef KILO_RX_DIAGNOSTICS
 static struct terminal_rx_diagnostics diag, frozen;
@@ -99,8 +105,20 @@ static int pump_rx(void) {
         if (n != 1) return -1;
         DIAG_COUNT(rx_poll);
         if (rx_count == RX_CAPACITY) {
+            /* FIO-SAVE I4: recoverable overflow (S1-R2 §13). The byte in c
+             * is dropped with all queued, unparsed input and any partial
+             * escape sequence; the parser holds until an idle gap. An
+             * overflow while already in HOLD drops only bytes HOLD would
+             * ignore: it is counted but raises no new event. */
             DIAG_COUNT(overflows);
-            return -1;
+            rx_head = rx_count = 0;
+            if (state != HOLD) overrun_pending = 1;
+            state = HOLD;
+            used = 0;
+#ifdef KILO_D07_ENABLED
+            d07_request_cancel();
+#endif
+            continue;
         }
         rx_fifo[(rx_head + rx_count) % RX_CAPACITY] = c;
         ++rx_count;
@@ -191,6 +209,7 @@ static int message(const char *s) {
 
 int terminal_open(void) {
     state = INPUT;
+    overrun_pending = 0;
     used = 0;
     bound = have_saved = ready = transport_error = 0;
     rx_head = rx_count = 0;
@@ -218,7 +237,9 @@ int terminal_open(void) {
     return 0;
 }
 
-int terminal_close(int failed) {
+int terminal_close(int failed) { return terminal_close_text(failed, NULL); }
+
+int terminal_close_text(int failed, const char *text) {
     int result = failed != 0 || transport_error;
 #ifdef KILO_D07_ENABLED
     if (result) d07_error();
@@ -233,6 +254,7 @@ int terminal_close(int failed) {
             result = 1;
         }
         if (message(restored < 0 ? "Kilo68k: terminal restore FAILED"
+                    : text ? text
                     : result ? "Kilo68k: error; RAM text discarded"
                              : "Kilo68k: RAM text discarded") < 0) result = 1;
         if (message("\r") < 0) result = 1;
@@ -291,6 +313,8 @@ static enum terminal_input_result parse_byte(unsigned char c, int *key) {
         else if (c == 8 || c == 127) *key = KEY_BACKSPACE;
         else if (c == 15) *key = KEY_OPEN;   /* O2: Ctrl-O */
         else if (c == 21) *key = KEY_CLEAR;  /* O2: Ctrl-U */
+        else if (c == 19) *key = KEY_SAVE;   /* FIO-SAVE I3: Ctrl-S */
+        else if (c == 23) *key = KEY_SAVE_AS; /* FIO-SAVE I3: Ctrl-W */
         else if (c >= 32 && c <= 126) *key = c;
     } else if (state == ESCAPE) {
         if (c == '[') state = CSI;
@@ -318,6 +342,8 @@ static enum terminal_input_result read_input(int *key, int polling) {
     int n = 0;
     *key = KEY_NONE;
     if (!ready || transport_error) return TERMINAL_INPUT_ERROR;
+    /* FIO-SAVE I4: reported (without consuming input) until acknowledged */
+    if (overrun_pending) return TERMINAL_INPUT_OVERRUN;
     if (rx_count) {
         c = rx_fifo[rx_head];
         rx_head = (rx_head + 1U) % RX_CAPACITY;
@@ -396,6 +422,7 @@ enum terminal_input_result terminal_poll_input(int *key) {
 int terminal_read_key(int *key) {
     enum terminal_input_result result = terminal_read_input(key);
     if (result == TERMINAL_INPUT_ERROR) return -1;
+    /* FIO-SAVE I4: an overrun is no key (the caller acknowledges it) */
     return result == TERMINAL_INPUT_EVENT ? 1 : 0;
 }
 

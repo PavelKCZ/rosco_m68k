@@ -12,6 +12,7 @@
 
 #include <stdint.h>
 #include "editor.h"
+#include "docid.h"
 
 /* Bytes requested per fl_fread call. */
 #define FIO_CHUNK_BYTES 512U
@@ -33,7 +34,12 @@ enum fio_error {
     FIO_ERR_SHORT_READ,     /* fl_fread returned fewer bytes than requested (media error) */
     FIO_ERR_PREMATURE_EOF,  /* fl_fread reported EOF before the expected size */
     FIO_ERR_SERVICE,        /* the RX service callback failed */
-    FIO_ERR_EDITOR          /* editor_load rejected the validated text (internal error) */
+    FIO_ERR_EDITOR,         /* editor_load rejected the validated text (internal error) */
+    /* FIO-SAVE I1: fl_lookup results (OD-R1-3, OD-L1-2) */
+    FIO_ERR_AMBIGUOUS,      /* more than one entry matches the name (fails closed) */
+    FIO_ERR_NOT_DIR,        /* a path component that must be a directory is a file */
+    FIO_ERR_READ,           /* media read or directory chain error during the lookup */
+    FIO_ERR_BUSY            /* the library reported unwritten FAT changes (internal) */
 };
 
 /* Called between bounded filesystem operations; return < 0 to abort.
@@ -49,12 +55,22 @@ struct fio_result {
     uint32_t doc_crc32;     /* CRC-32 of the normalised text (valid on success) */
     uint32_t error_offset;  /* raw offset for FIO_ERR_BAD_BYTE / FIO_ERR_TOO_LARGE */
     uint8_t error_byte;     /* offending byte for FIO_ERR_BAD_BYTE */
-    uint8_t padded_name;    /* 1 if the short-extension fallback opened the file */
+    /* FIO-SAVE I1: 1 if fl_lookup matched only through the read-only legacy
+     * padded short-extension rule (a typed padded name). */
+    uint8_t padded_name;
+    /* FIO-SAVE I1: raw line endings (valid on success) and their class. */
+    uint32_t lf_count, crlf_count, cr_count;
+    enum doc_eol eol;
 };
 
 /* CRC-32 (IEEE 802.3, reflected, as zlib crc32): start with crc = 0 and
  * feed the data in any number of pieces. */
 uint32_t fio_crc32(uint32_t crc, const void *data, uint32_t length);
+
+/* FIO-SAVE I2: the SD card object and the read callback shared with fsave.c. */
+#include <sdfat.h>
+SDCard *fio_card(void);
+int fio_media_read(uint32 sector, uint8 *buffer, uint32 sector_count);
 
 /* Initialise the SD card and attach the FAT volume read-only. Marks the
  * volume as mounted only on success. */

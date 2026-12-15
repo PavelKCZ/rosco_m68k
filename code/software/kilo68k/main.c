@@ -2,6 +2,9 @@
 #include <stddef.h>
 #include "editor.h"
 #include "open.h"
+#include "docid.h"
+#include "prompt.h"
+#include "save.h"
 #include "terminal.h"
 
 #define INPUT_BATCH_BYTES 64U
@@ -28,12 +31,33 @@ static int d07_fixture_valid(const struct editor *e) {
 }
 #endif
 
+/* FIO-SAVE I3: truthful exit texts (S1-R2 §12.7); "saved" only when the text
+ * equals the last verified save. */
+static const char *exit_text(const struct editor *e, int failed) {
+    enum doc_origin origin = docid_get()->origin;
+    if (!failed) {
+        if (prompt_discard_confirmed()) return "Kilo68k: exited; unsaved changes discarded";
+        if (docid_saved_and_clean(e)) return "Kilo68k: exited (text matches verified save)";
+        if (origin == DOC_OPENED && !e->dirty) return "Kilo68k: exited (text unchanged since Open)";
+        return "Kilo68k: exited (no text entered)";
+    }
+    if (e->dirty) return "Kilo68k: terminal error; unsaved changes lost";
+    if (origin == DOC_SAVED) return "Kilo68k: terminal error; text matches verified save";
+    if (origin == DOC_OPENED) return "Kilo68k: terminal error; text was unchanged since Open";
+    return "Kilo68k: terminal error; no text was entered";
+}
+
+/* The single quit level: 1 exit, 0 stay, -1 fatal. */
+static int quit_check(void) { return prompt_quit_check(&document); }
+
 int kmain(void) {
     int failed = 1;
 #ifdef KILO_RX_DIAGNOSTICS
     int showing_snapshot = 0;
 #endif
     if (editor_init(&document, document_text, EDITOR_CAPACITY) < 0) goto cleanup;
+    docid_reset(&document);
+    prompt_reset();
     if (terminal_open() < 0) goto cleanup;
     if (editor_render(&document) < 0) goto cleanup;
     for (;;) {
@@ -43,12 +67,27 @@ int kmain(void) {
         enum terminal_input_result input = terminal_read_input(&key);
         if (input == TERMINAL_INPUT_ERROR) goto cleanup;
         if (input == TERMINAL_INPUT_EMPTY) continue;
+        if (input == TERMINAL_INPUT_OVERRUN) {
+            /* FIO-SAVE I4: recover; no queued command survives (FIFO emptied) */
+            terminal_overrun_ack();
+            editor_set_message(&document, "INPUT OVERRUN: SOME KEYS WERE LOST; TEXT KEPT", 0);
+            if (editor_render(&document) < 0) goto cleanup;
+            continue;
+        }
         for (;;) {
             /* Both PROGRESS and EVENT consume exactly one parser byte. */
             ++consumed;
             if (input == TERMINAL_INPUT_EVENT) {
                 int result;
-                if (key == KEY_QUIT) { failed = 0; goto cleanup; }
+                if (key == KEY_QUIT) {
+                    int q;
+                    if (document.message) editor_set_message(&document, NULL, 0);
+                    q = quit_check();
+                    if (q < 0) goto cleanup;
+                    if (q > 0) { failed = 0; goto cleanup; }
+                    dirty = 1;
+                    break;
+                }
                 /* O2: a row-25 message stays until the next key event. */
                 if (document.message) {
                     editor_set_message(&document, NULL, 0);
@@ -56,10 +95,16 @@ int kmain(void) {
                 }
                 /* O2: Open is a barrier; it ends the batch, consumes its own
                  * input and discards what arrived during the blocking read. */
-                if (key == KEY_OPEN) {
-                    int status = open_command(&document);
+                if (key == KEY_OPEN || key == KEY_SAVE || key == KEY_SAVE_AS) {
+                    int status = key == KEY_OPEN ? open_command(&document) :
+                                 key == KEY_SAVE ? save_command(&document) :
+                                 save_as_command(&document);
                     if (status < 0) goto cleanup;
-                    if (status > 0) { failed = 0; goto cleanup; }
+                    if (status > 0) {               /* Ctrl-Q in a prompt */
+                        int q = quit_check();
+                        if (q < 0) goto cleanup;
+                        if (q > 0) { failed = 0; goto cleanup; }
+                    }
                     dirty = 1;
                     break;
                 }
@@ -128,6 +173,13 @@ int kmain(void) {
             input = terminal_poll_input(&key);
             if (input == TERMINAL_INPUT_ERROR) goto cleanup;
             if (input == TERMINAL_INPUT_EMPTY) break;
+            if (input == TERMINAL_INPUT_OVERRUN) {
+                /* FIO-SAVE I4: abort the batch; recover with a full redraw */
+                terminal_overrun_ack();
+                editor_set_message(&document, "INPUT OVERRUN: SOME KEYS WERE LOST; TEXT KEPT", 0);
+                dirty = 1;
+                break;
+            }
         }
         if (dirty) {
             if (editor_render(&document) < 0) goto cleanup;
@@ -135,5 +187,5 @@ int kmain(void) {
         }
     }
 cleanup:
-    return terminal_close(failed);
+    return terminal_close_text(failed, exit_text(&document, failed));
 }

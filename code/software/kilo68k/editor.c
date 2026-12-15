@@ -134,7 +134,7 @@ int editor_init(struct editor *e, char *storage, uint32_t capacity) {
     reset_state(e);
     e->message_cursor = 0;
     e->message = NULL;
-    e->filename = NULL;
+    e->doc = NULL;
     return 0;
 }
 
@@ -143,9 +143,20 @@ void editor_set_message(struct editor *e, const char *message, uint8_t cursor) {
     e->message_cursor = message ? cursor : 0;
 }
 
-void editor_set_filename(struct editor *e, const char *filename) {
-    e->filename = filename;
+void editor_set_doc_state(struct editor *e, const struct editor_doc_state *doc) {
+    e->doc = doc;
 }
+
+void editor_spans(const struct editor *e, const char *data[2], uint32_t length[2]) {
+    data[0] = e->text;
+    length[0] = e->gap_start;
+    data[1] = e->text + e->gap_end;
+    length[1] = e->capacity - e->gap_end;
+}
+
+uint32_t editor_lf_count(const struct editor *e) { return e->line_count - 1U; }
+
+void editor_mark_clean(struct editor *e) { e->dirty = 0; }
 
 /* Walk forward count lines from the start of a line; -1 if the document
  * has fewer lines (inconsistent caller state) or RX service fails. */
@@ -479,25 +490,37 @@ static int message_text(const char *s) {
     return append(s, n);
 }
 
-/* O2: "FILE <name>[ (MODIFIED)] - Ctrl-Q discards", at most 79 characters.
- * A longer name keeps its tail behind "...". */
-#define FILE_NAME_ROOM 45U
-static int file_line(const struct editor *e) {
-    const char *name = e->filename;
+/* FIO-SAVE I3: the row-25 file line (see editor.h), at most 79 characters. */
+#define HINT_NORMAL " - ^W save as  ^O open  ^Q quit"
+#define HINT_BLOCKED " - WRITES BLOCKED  ^O open  ^Q quit"
+static unsigned int text_length(const char *s) {
     unsigned int n = 0;
-    while (name[n]) {
-        if (!printable(name[n])) return -1;
-        ++n;
+    while (s[n]) ++n;
+    return n;
+}
+static int file_line(const struct editor *e) {
+    const char *name = e->doc ? e->doc->name : NULL;
+    const char *hint = e->doc && e->doc->writes_blocked ? HINT_BLOCKED : HINT_NORMAL;
+    const char *state;
+    unsigned int n, room;
+    if (!name || !name[0]) {
+        if (literal(e->dirty ? "NEW TEXT (NOT SAVED)" : "NEW TEXT") < 0) return -1;
+        return literal(hint);
     }
+    state = e->dirty ? " (MODIFIED)" :
+            e->doc->origin == EDITOR_ORIGIN_SAVED ? " (SAVED)" : "";
+    n = text_length(name);
+    for (room = 0; room < n; ++room)
+        if (!printable(name[room])) return -1;
+    room = EDITOR_MESSAGE_MAX - 5U - text_length(state) - text_length(hint);
     if (literal("FILE ") < 0) return -1;
-    if (n > FILE_NAME_ROOM) {
+    if (n > room) {
         if (literal("...") < 0) return -1;
-        name += n - (FILE_NAME_ROOM - 3U);
-        n = FILE_NAME_ROOM - 3U;
+        name += n - (room - 3U);
+        n = room - 3U;
     }
-    if (append(name, n) < 0) return -1;
-    if (e->dirty && literal(" (MODIFIED)") < 0) return -1;
-    return literal(" - Ctrl-Q discards");
+    if (append(name, n) < 0 || literal(state) < 0) return -1;
+    return literal(hint);
 }
 
 static int cup(unsigned int row, unsigned int column) {
@@ -578,18 +601,15 @@ int editor_render(const struct editor *e) {
     if (cup(25, 1) < 0 || literal("\033[2K") < 0) return -1;
     if (e->message) {
         if (message_text(e->message) < 0) return -1;
-    } else if (e->filename) {
-        if (file_line(e) < 0) return -1;
-    } else if (literal("RAM ONLY - Ctrl-Q exits immediately and discards all text.") < 0)
-        return -1;
+    } else if (file_line(e) < 0) return -1;
     if (terminal_service_rx() < 0) return -1;
     if (e->message_cursor) {
         if (cup(25, e->message_cursor) < 0) return -1;
     } else if (cup(screen_row, screen_column) < 0) return -1;
     if (literal("\033[?25h") < 0) return -1;
     /* Bound: 10 + 2084 + (11 + 76) + (11 + 79) + 14 = 2285 for 7-digit
-     * numbers; row 25 holds at most EDITOR_MESSAGE_MAX characters (the RAM-only
-     * warning has 58). No ED/CR/LF, padding or colors are emitted.
+     * numbers; row 25 holds at most EDITOR_MESSAGE_MAX characters (messages
+     * and the FIO-SAVE file line). No ED/CR/LF, padding or colors are emitted.
      * Assemble everything before issuing any write, including on errors. */
     if (frame_length > EDITOR_FRAME_BOUND) return -1;
     if (terminal_service_rx() < 0) return -1;
@@ -619,3 +639,14 @@ int editor_render(const struct editor *e) {
     return result;
 }
 #endif
+
+/* FIO-SAVE I3: row 25 only: CUP(25,1) EL text CUP(row,col); <= 99 bytes. */
+int editor_render_status_row(const struct editor *e, const char *text) {
+    if (!state_valid(e) || !text) return -1;
+    frame_length = 0;
+    if (cup(25, 1) < 0 || literal("\033[2K") < 0 || message_text(text) < 0 ||
+        cup((unsigned int)(e->cy - e->rowoff) + 1U, (unsigned int)(e->cx - e->coloff) + 1U) < 0)
+        return -1;
+    if (frame_length > EDITOR_STATUS_ROW_BOUND) return -1;
+    return terminal_write(frame, frame_length);
+}

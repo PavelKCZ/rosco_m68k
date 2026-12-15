@@ -4,8 +4,11 @@
  * The SD TRAP stubs and the fat_io_lib entry points used by fileio.c are
  * mocked here. The mock follows the contracts audited in FIO0
  * (fat_filelib.c): fl_fread returns bytes, -1 at or past the file length,
- * and a short count when a sector read fails; SFN-only names with a short
- * extension match only when padded with spaces.
+ * and a short count when a sector read fails.
+ * FIO-SAVE I1: fl_lookup follows the L1 model (ASCII case-insensitive match of
+ * the stored name; a query whose 1-2 character extension is padded with
+ * spaces matches only through the legacy rule, legacy_match = 1). fileio no
+ * longer retries with a padded name and never calls fl_is_dir.
  */
 #include <assert.h>
 #include <stdio.h>
@@ -55,6 +58,7 @@ static char opened_paths[4][300];
 static int fail_seek_end, fail_seek_set, fail_tell;
 static uint32_t fail_offset;        /* first byte whose sector read fails; 0 = none */
 static int fread_calls, max_request;
+static int lookup_calls, lookup_error;      /* FIO-SAVE I1: forced fl_lookup failure code */
 static uint32_t position;
 static struct entry *current;
 static int handle_token;
@@ -67,21 +71,69 @@ int fl_attach_media(fn_diskio_read rd, fn_diskio_write wr) {
     return attach_status;
 }
 
-void *fl_fopen(const char *path, const char *mode) {
+/* FIO-SAVE I1: the L1 name model (see the header comment). */
+static int same_name(const char *a, const char *b) {
+    while (*a && *b) {
+        char x = *a, y = *b;
+        if (x >= 'a' && x <= 'z') x = (char)(x - 32);
+        if (y >= 'a' && y <= 'z') y = (char)(y - 32);
+        if (x != y) return 0;
+        ++a; ++b;
+    }
+    return *a == 0 && *b == 0;
+}
+static struct entry *find(const char *path, int *legacy) {
+    char tmp[300];
+    size_t n = strlen(path), end = n, dot;
     int i;
+    *legacy = 0;
+    for (i = 0; i < entries; ++i)
+        if (same_name(volume[i].name, path)) return &volume[i];
+    while (end > 0 && path[end - 1] == ' ') --end;
+    if (end == n || end >= sizeof(tmp)) return NULL;
+    for (dot = end; dot > 0 && path[dot - 1] != '.' && path[dot - 1] != '/'; --dot) {}
+    if (dot == 0 || path[dot - 1] != '.' || n - dot != 3 || end - dot < 1 || end - dot > 2) return NULL;
+    memcpy(tmp, path, end);
+    tmp[end] = 0;
+    for (i = 0; i < entries; ++i)
+        if (same_name(volume[i].name, tmp)) { *legacy = 1; return &volume[i]; }
+    return NULL;
+}
+
+int fl_lookup(const char *path, int policy, struct fl_lookup_result *out) {
+    struct entry *e;
+    int legacy;
+    assert(policy == FL_LOOKUP_LEGACY_READ && path && out);
+    ++lookup_calls;
+    memset(out, 0, sizeof(*out));
+    if (!attached) { lookup_error = FL_ERR_NOT_MOUNTED; return -1; }
+    if (lookup_error) return -1;
+    e = find(path, &legacy);
+    if (!e) { out->kind = FL_LOOKUP_NONE; return 0; }
+    out->kind = e->is_dir ? FL_LOOKUP_DIR : FL_LOOKUP_FILE;
+    out->size = e->size;
+    out->legacy_match = (uint8_t)legacy;
+    return 0;
+}
+
+int fl_last_error(void) { return lookup_error; }
+
+void *fl_fopen(const char *path, const char *mode) {
+    struct entry *e;
+    int legacy;
     assert(strcmp(mode, "r") == 0);
     assert(open_handles == 0);
     if (fopen_calls < 4) strcpy(opened_paths[fopen_calls], path);
     ++fopen_calls;
     if (!attached) return NULL;
-    for (i = 0; i < entries; ++i)
-        if (!volume[i].is_dir && strcmp(volume[i].name, path) == 0) {
-            current = &volume[i];
-            position = 0;
-            ++open_handles;
-            ++opens;
-            return &handle_token;
-        }
+    e = find(path, &legacy);
+    if (e && !e->is_dir) {
+        current = e;
+        position = 0;
+        ++open_handles;
+        ++opens;
+        return &handle_token;
+    }
     return NULL;
 }
 
@@ -157,6 +209,7 @@ static void reset(void) {
     fail_seek_end = fail_seek_set = fail_tell = 0;
     fail_offset = 0;
     fread_calls = max_request = 0;
+    lookup_calls = lookup_error = 0;
     service_calls = service_fail_at = 0;
     memset(out, 0x55, sizeof(out));
     fio_unmount();                                      /* O2: no cached mount between cases */
@@ -407,16 +460,18 @@ static void test_errors(void) {
     CASE(missing file);
     add("/OTHER.TXT", "x", 1);
     expect_fail("/MISSING.TXT", EDITOR_CAPACITY, FIO_ERR_NOT_FOUND, &r);
-    assert(opens == 0 && fopen_calls == 1 && is_dir_calls == 1);
+    /* FIO-SAVE I1 (delta D-I1-01): classified by fl_lookup, not opened */
+    assert(opens == 0 && fopen_calls == 0 && is_dir_calls == 0 && lookup_calls == 1);
 
-    CASE(missing file with short extension tries padding once);
+    CASE(missing file with short extension is not retried padded);
+    /* FIO-SAVE I1 (delta D-I1-02): the padded retry is removed (F-1) */
     expect_fail("/MISSING.TX", EDITOR_CAPACITY, FIO_ERR_NOT_FOUND, &r);
-    assert(fopen_calls == 2 && strcmp(opened_paths[1], "/MISSING.TX ") == 0);
+    assert(fopen_calls == 0 && lookup_calls == 1);
 
     CASE(directory);
     add_dir("/DOCS");
     expect_fail("/DOCS", EDITOR_CAPACITY, FIO_ERR_IS_DIRECTORY, &r);
-    assert(fopen_calls == 1);
+    assert(fopen_calls == 0 && is_dir_calls == 0);
 
     CASE(invalid paths);
     {
@@ -491,38 +546,119 @@ static void test_errors(void) {
     assert(r.raw_read == 0);
 }
 
+/* FIO-SAVE I1 (delta D-I1-03): short extensions after L1. An SFN-only entry
+ * matches its display form directly; a typed padded name matches only
+ * through the legacy rule; nothing is ever retried with a changed name. */
 static void test_short_extension(void) {
     struct fio_result r;
-    CASE(padded name);
-    add("/NOTE.TX ", "pad\n", 4);                       /* SFN-only entry, two-char extension */
+    CASE(sfn-only short extension opens directly);
+    add("/NOTE.TX", "pad\n", 4);
     expect_ok("/NOTE.TX", "pad\n", 4, "pad\n", 4);
-    assert(fopen_calls == 2 && strcmp(opened_paths[0], "/NOTE.TX") == 0);
-    assert(strcmp(opened_paths[1], "/NOTE.TX ") == 0);
+    assert(fopen_calls == 1 && strcmp(opened_paths[0], "/NOTE.TX") == 0);
 
-    CASE(one char extension);
-    add("/A.C  ", "c", 1);
-    assert(load("/A.C", EDITOR_CAPACITY, &r) == FIO_OK && r.padded_name == 1);
-    assert(strcmp(opened_paths[1], "/A.C  ") == 0);
+    CASE(case-insensitive display match);
+    add("/A.C", "c", 1);
+    assert(load("/a.c", EDITOR_CAPACITY, &r) == FIO_OK && r.padded_name == 0 && fopen_calls == 1);
 
-    CASE(direct match is not padded);
-    add("/NOTE.TX", "direct", 6);
-    assert(load("/NOTE.TX", EDITOR_CAPACITY, &r) == FIO_OK && r.padded_name == 0 && fopen_calls == 1);
+    CASE(typed padded name uses the legacy rule);
+    add("/A.C", "c", 1);
+    assert(load("/A.C  ", EDITOR_CAPACITY, &r) == FIO_OK && r.padded_name == 1);
+    assert(lookup_calls == 1 && fopen_calls == 1 && strcmp(opened_paths[0], "/A.C  ") == 0);
 
-    CASE(no padding for three-char or missing extension or dot directory);
+    CASE(missing names are never retried);
     expect_fail("/NOTE.TXT", EDITOR_CAPACITY, FIO_ERR_NOT_FOUND, &r);
-    assert(fopen_calls == 1);
+    assert(fopen_calls == 0 && lookup_calls == 1);
     reset();
     expect_fail("/README", EDITOR_CAPACITY, FIO_ERR_NOT_FOUND, &r);
-    assert(fopen_calls == 1);
+    assert(fopen_calls == 0 && lookup_calls == 1);
     reset();
     expect_fail("/V1.0/README", EDITOR_CAPACITY, FIO_ERR_NOT_FOUND, &r);
-    assert(fopen_calls == 1);
+    assert(fopen_calls == 0);
     reset();
     expect_fail("/.ab", EDITOR_CAPACITY, FIO_ERR_NOT_FOUND, &r);
-    assert(fopen_calls == 1);
-    reset();
-    expect_fail("/NAME.", EDITOR_CAPACITY, FIO_ERR_NOT_FOUND, &r);
-    assert(fopen_calls == 1);
+    assert(fopen_calls == 0);
+}
+
+/* FIO-SAVE I1: fl_lookup error mapping; ambiguity fails closed (OD-L1-2). */
+static void test_lookup_errors(void) {
+    static const struct { int code; enum fio_error error; int keeps; } map[] = {
+        {FL_ERR_AMBIGUOUS, FIO_ERR_AMBIGUOUS, 1},
+        {FL_ERR_NOT_DIR, FIO_ERR_NOT_DIR, 1},
+        {FL_ERR_READ, FIO_ERR_READ, 0},
+        {FL_ERR_CHAIN, FIO_ERR_READ, 0},
+        {FL_ERR_BUSY, FIO_ERR_BUSY, 0},
+        {FL_ERR_ARG, FIO_ERR_PATH, 1},
+        {FL_ERR_NOT_FOUND, FIO_ERR_NOT_FOUND, 0},
+    };
+    struct fio_result r;
+    unsigned int i;
+    for (i = 0; i < sizeof(map) / sizeof(map[0]); ++i) {
+        CASE(lookup error mapping);
+        add("/FOO.C", "x", 1);
+        lookup_error = 0;
+        assert(fio_mount() == FIO_OK);
+        lookup_error = map[i].code;
+        assert(fio_read_document("/FOO.C", out, EDITOR_CAPACITY, NULL, NULL, &r) == map[i].error);
+        assert(fopen_calls == 0 && lookup_calls == 1);     /* no retry, no open */
+    }
+    CASE(open document keeps or drops the mount per lookup result);
+    for (i = 0; i < sizeof(map) / sizeof(map[0]); ++i) {
+        static char doc[EDITOR_CAPACITY];
+        struct editor d;
+        reset();
+        add("/FOO.C", "x", 1);
+        assert(editor_init(&d, doc, EDITOR_CAPACITY) == 0 && editor_load(&d, "keep", 4) == 0);
+        lookup_error = 0;
+        assert(fio_mount() == FIO_OK);
+        lookup_error = map[i].code;
+        assert(fio_open_document(&d, "/FOO.C", NULL, NULL, &r) == map[i].error);
+        assert(fio_mounted() == map[i].keeps);
+        assert(editor_length(&d) == 4 && editor_check(&d) == 0);      /* document untouched */
+    }
+}
+
+/* FIO-SAVE I1: raw line-ending counts and classification (S1-R2 §11.3). */
+static void test_eol_counts(void) {
+    static unsigned char big[1100];
+    static const struct { const char *raw; uint32_t lf, crlf, cr; enum doc_eol eol; } c[] = {
+        {"", 0, 0, 0, DOC_EOL_NONE},
+        {"abc", 0, 0, 0, DOC_EOL_NONE},
+        {"a\nb\n", 2, 0, 0, DOC_EOL_LF},
+        {"a\r\nb\r\n", 0, 2, 0, DOC_EOL_CRLF},
+        {"a\rb\r", 0, 0, 2, DOC_EOL_CR},
+        {"a\rb", 0, 0, 1, DOC_EOL_CR},
+        {"end\r", 0, 0, 1, DOC_EOL_CR},
+        {"\r\r\n", 0, 1, 1, DOC_EOL_MIXED},
+        {"a\nb\r\nc", 1, 1, 0, DOC_EOL_MIXED},
+        {"a\nb\rc", 1, 0, 1, DOC_EOL_MIXED},
+        {"a\r\nb\rc\n", 1, 1, 1, DOC_EOL_MIXED},
+    };
+    struct fio_result r;
+    unsigned int i, split;
+    for (i = 0; i < sizeof(c) / sizeof(c[0]); ++i) {
+        CASE(eol counts);
+        add("/E.TXT", c[i].raw, (uint32_t)strlen(c[i].raw));
+        assert(load("/E.TXT", EDITOR_CAPACITY, &r) == FIO_OK);
+        assert(r.lf_count == c[i].lf && r.crlf_count == c[i].crlf && r.cr_count == c[i].cr);
+        assert(r.eol == c[i].eol);
+    }
+    /* CR LF split across the 512-byte chunk boundary, and CR as the last byte
+     * of a chunk followed by a non-LF byte. */
+    for (split = 510; split <= 513; ++split) {
+        CASE(eol counts across chunk boundary);
+        memset(big, 'x', sizeof(big));
+        big[split - 1] = '\r';
+        big[split] = '\n';
+        add("/B.TXT", big, sizeof(big));
+        assert(load("/B.TXT", EDITOR_CAPACITY, &r) == FIO_OK);
+        assert(r.crlf_count == 1 && r.lf_count == 0 && r.cr_count == 0 && r.eol == DOC_EOL_CRLF);
+        reset();
+        memset(big, 'x', sizeof(big));
+        big[split - 1] = '\r';
+        add("/B.TXT", big, sizeof(big));
+        assert(load("/B.TXT", EDITOR_CAPACITY, &r) == FIO_OK);
+        assert(r.cr_count == 1 && r.crlf_count == 0 && r.eol == DOC_EOL_CR);
+    }
 }
 
 static void test_service(void) {
@@ -726,6 +862,8 @@ int main(void) {
     test_capacity();
     test_errors();
     test_short_extension();
+    test_lookup_errors();
+    test_eol_counts();
     test_service();
     test_open_document();
     test_mount_cache();

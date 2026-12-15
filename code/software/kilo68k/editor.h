@@ -31,6 +31,17 @@
  * so the terminal cannot scroll). */
 #define EDITOR_MESSAGE_MAX 79U
 
+/* FIO-SAVE I3: row-25 document state (owned by docid.c). origin is one of
+ * EDITOR_ORIGIN_*; name "" or NULL means unnamed. */
+#define EDITOR_ORIGIN_NEW 0U
+#define EDITOR_ORIGIN_OPENED 1U
+#define EDITOR_ORIGIN_SAVED 2U
+struct editor_doc_state {
+    const char *name;
+    uint8_t origin;
+    uint8_t writes_blocked;
+};
+
 enum editor_diagnostic {
     EDITOR_DIAG_READY = 0,
     EDITOR_DIAG_DOCUMENT_FULL
@@ -55,12 +66,14 @@ struct editor {
     /* O2: 1 after a content change since init or the last editor_load. */
     uint8_t dirty;
     /* O2: row 25 shows message (prompt or command result) if non-NULL, else
-     * the file line if filename is non-NULL, else the RAM-only warning.
+     * the FIO-SAVE file line built from doc and dirty (editor_set_doc_state).
      * message_cursor 1..80 puts the cursor on row 25; 0 keeps it in the
      * document. The strings are owned by the caller. */
     uint8_t message_cursor;
     const char *message;
-    const char *filename;
+    /* FIO-SAVE I3: document state shown on row 25 when no message is set
+     * (NULL = an unnamed document that was never opened or saved). */
+    const struct editor_doc_state *doc;
 };
 
 /* 0 on success; -1 for NULL storage or capacity outside 1..MAX. */
@@ -74,9 +87,28 @@ int editor_key(struct editor *e, int key);
 /* Row-25 message (NULL to clear) and cursor column (0 = document cursor).
  * At most EDITOR_MESSAGE_MAX printable characters are shown. */
 void editor_set_message(struct editor *e, const char *message, uint8_t cursor);
-/* Name shown on row 25 when no message is set (NULL = RAM-only warning). */
-void editor_set_filename(struct editor *e, const char *filename);
+/* FIO-SAVE I3: document state for the row-25 file line (NULL = unnamed NEW).
+ * Row 25 without a message shows, at most 79 characters:
+ *   NEW TEXT[ (NOT SAVED)]<hint>            unnamed
+ *   FILE <name>[ (SAVED)| (MODIFIED)]<hint> named (SAVED only when clean)
+ * <hint> = " - ^W save as  ^O open  ^Q quit", or with writes blocked
+ * " - WRITES BLOCKED  ^O open  ^Q quit". A long name keeps its tail behind
+ * "...". */
+void editor_set_doc_state(struct editor *e, const struct editor_doc_state *doc);
 int editor_render(const struct editor *e);
+/* FIO-SAVE I3: rewrite row 25 only with text (at most EDITOR_MESSAGE_MAX
+ * printable characters), then put the cursor back at its document position.
+ * At most EDITOR_STATUS_ROW_BOUND bytes; used for storage progress, where a
+ * full frame must not be sent. 0 success, -1 invalid state or write error. */
+#define EDITOR_STATUS_ROW_BOUND 99U
+int editor_render_status_row(const struct editor *e, const char *text);
+/* FIO-SAVE I1: the logical document as two read-only spans: text[0,
+ * gap_start) and text[gap_end, capacity). Valid until the next edit. */
+void editor_spans(const struct editor *e, const char *data[2], uint32_t length[2]);
+/* FIO-SAVE I1: number of line separators ('\n') = line_count - 1. */
+uint32_t editor_lf_count(const struct editor *e);
+/* FIO-SAVE I1: clear dirty only (Save As commit point); nothing else changes. */
+void editor_mark_clean(struct editor *e);
 
 /* Number of stored text bytes (including separators). */
 uint32_t editor_length(const struct editor *e);

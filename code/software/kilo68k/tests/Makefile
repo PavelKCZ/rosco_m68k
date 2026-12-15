@@ -5,8 +5,8 @@ HOST_CC ?= cc
 # -Wno-unused-function, as in software.mk for the target.
 CPPFLAGS = -I.. -I../../libs/src/termios/include -I../../libs/src/sdfat/include
 CFLAGS = -std=c11 -O1 -g -Wall -Wextra -Werror -pedantic -Wno-unused-function
-SOURCES = test.c ansi.c ../editor.c ../terminal.c ../main.c ../open.c ../fileio.c sdfat_stub.c
-HEADERS = ansi.h ../editor.h ../terminal.h ../open.h ../fileio.h ../../libs/src/termios/include/termios.h
+SOURCES = test.c ansi.c ../editor.c ../terminal.c ../main.c ../open.c ../fileio.c ../docid.c ../prompt.c ../save.c ../fsave.c sdfat_stub.c
+HEADERS = ansi.h ../editor.h ../terminal.h ../open.h ../fileio.h ../docid.h ../prompt.h ../save.h ../fsave.h ../../libs/src/termios/include/termios.h
 
 .PHONY: test sanitize
 test: build/test
@@ -43,8 +43,8 @@ build/test-diagnostics-sanitize: $(SOURCES) $(HEADERS) Makefile
 # sdfat headers need -Wno-unused-function, as in software.mk for the target.
 FILEIO_CFLAGS = $(CFLAGS) -Wno-unused-function
 FILEIO_CPPFLAGS = -I.. -I../../libs/src/sdfat/include
-FILEIO_SOURCES = test_fileio.c ../fileio.c ../editor.c
-FILEIO_HEADERS = ../fileio.h ../editor.h ../../libs/src/sdfat/include/sdfat.h ../../libs/src/sdfat/include/fat_filelib.h
+FILEIO_SOURCES = test_fileio.c ../fileio.c ../editor.c ../docid.c
+FILEIO_HEADERS = ../fileio.h ../editor.h ../docid.h ../../libs/src/sdfat/include/sdfat.h ../../libs/src/sdfat/include/fat_filelib.h
 
 .PHONY: test-fileio sanitize-fileio
 test-fileio: build/test-fileio
@@ -63,8 +63,8 @@ build/test-fileio-sanitize: $(FILEIO_SOURCES) $(FILEIO_HEADERS) Makefile
 
 # O2: read-only Open integration (real kmain, terminal, editor, open, fileio)
 # against scripted termios and SD/FAT mocks.
-OPEN_SOURCES = test_open.c ansi.c ../main.c ../terminal.c ../editor.c ../open.c ../fileio.c
-OPEN_HEADERS = ansi.h ../editor.h ../terminal.h ../open.h ../fileio.h ../../libs/src/sdfat/include/sdfat.h
+OPEN_SOURCES = test_open.c ansi.c ../main.c ../terminal.c ../editor.c ../open.c ../fileio.c ../docid.c ../prompt.c ../save.c ../fsave.c
+OPEN_HEADERS = ansi.h ../editor.h ../terminal.h ../open.h ../fileio.h ../docid.h ../prompt.h ../save.h ../fsave.h ../prompt.h ../save.h ../fsave.h ../../libs/src/sdfat/include/sdfat.h
 
 .PHONY: test-open sanitize-open
 test-open: build/test-open
@@ -96,3 +96,135 @@ build/test-rxfix3: test_rxfix3.c ../editor.c ../editor.h ../terminal.h Makefile
 build/test-rxfix3-sanitize: test_rxfix3.c ../editor.c ../editor.h ../terminal.h Makefile
 	mkdir -p build
 	$(HOST_CC) $(CPPFLAGS) $(CFLAGS) -fno-omit-frame-pointer -fsanitize=address,undefined -fno-sanitize-recover=all test_rxfix3.c -o $@
+
+# FIO-SAVE I1: document identity, line-ending model and serializer, with the
+# production Open normaliser (fileio.c) over an in-memory single-file mock.
+DOCID_SOURCES = test_docid.c ../docid.c ../editor.c ../fileio.c
+DOCID_HEADERS = ../docid.h ../editor.h ../fileio.h
+
+.PHONY: test-docid sanitize-docid
+test-docid: build/test-docid
+	./build/test-docid
+
+sanitize-docid: build/test-docid-sanitize
+	./build/test-docid-sanitize
+
+build/test-docid: $(DOCID_SOURCES) $(DOCID_HEADERS) Makefile
+	mkdir -p build
+	$(HOST_CC) $(FILEIO_CPPFLAGS) $(FILEIO_CFLAGS) $(DOCID_SOURCES) -o $@
+
+build/test-docid-sanitize: $(DOCID_SOURCES) $(DOCID_HEADERS) Makefile
+	mkdir -p build
+	$(HOST_CC) $(FILEIO_CPPFLAGS) $(FILEIO_CFLAGS) -fno-omit-frame-pointer -fsanitize=address,undefined -fno-sanitize-recover=all $(DOCID_SOURCES) -o $@
+
+# FIO-SAVE I2: Save As storage core against the REAL integrated fat_io_lib.
+# The library is compiled separately with the target's fat_custom.h values
+# (only the endianness differs); the application sources use their default
+# view of the headers, exactly as in the target build. A few fl_* entry
+# points are wrapped (-Wl,--wrap) for clearly labelled test doubles; the
+# wrappers pass through unless a case arms an injection.
+LIBSRC = ../../libs/src/sdfat/fat_io_lib
+HOSTLIB_DEFS = -DFATFS_IS_LITTLE_ENDIAN=1 -DFATFS_INC_WRITE_SUPPORT=1 -DFATFS_INC_FORMAT_SUPPORT=1 \
+	-DFATFS_INC_TIME_DATE_SUPPORT=0 -DFATFS_INC_LFN_SUPPORT=1 -DFATFS_DIR_LIST_SUPPORT=1 \
+	-DFATFS_MAX_OPEN_FILES=16 -DFAT_BUFFER_SECTORS=8 -DFAT_BUFFERS=4 \
+	-DFAT_CLUSTER_CACHE_ENTRIES=128 -DBUILD_ROSCOM68K_SDFAT_LIB
+HOSTLIB_NAMES = fat_access fat_cache fat_filelib fat_format fat_misc fat_string fat_table fat_write
+HOSTLIB_OBJS = $(HOSTLIB_NAMES:%=build/hostlib/%.o)
+HOSTLIB_SAN_OBJS = $(HOSTLIB_NAMES:%=build/hostlib-san/%.o)
+SAN = -fno-omit-frame-pointer -fsanitize=address,undefined -fno-sanitize-recover=all
+WRAPS = -Wl,--wrap=fl_fclose,--wrap=fl_shutdown,--wrap=fl_last_error,--wrap=fl_last_rollback_error,--wrap=fl_attach_media,--wrap=fl_get_geometry,--wrap=fl_lookup,--wrap=fl_fopen,--wrap=fl_fread,--wrap=fl_fcreate
+FSAVE_APP = ../fsave.c ../fileio.c ../docid.c ../editor.c hostsd.c
+FSAVE_HEADERS = ../fsave.h ../fileio.h ../docid.h ../editor.h hostsd.h
+
+build/hostlib/%.o: $(LIBSRC)/%.c
+	mkdir -p build/hostlib
+	$(HOST_CC) -std=c11 -g -O1 -Wno-unused-function -Wno-unused-parameter -Wno-format $(HOSTLIB_DEFS) -I../../libs/src/sdfat/include -c $< -o $@
+
+build/hostlib-san/%.o: $(LIBSRC)/%.c
+	mkdir -p build/hostlib-san
+	$(HOST_CC) -std=c11 -g -O1 $(SAN) -Wno-unused-function -Wno-unused-parameter -Wno-format $(HOSTLIB_DEFS) -I../../libs/src/sdfat/include -c $< -o $@
+
+build/fixtures/fixtures.json: mkfat_fixtures.py
+	mkdir -p build/fixtures
+	/usr/bin/python3 -I -B mkfat_fixtures.py build/fixtures
+
+.PHONY: fixtures test-fsave-img sanitize-fsave-img
+fixtures: build/fixtures/fixtures.json
+
+test-fsave-img: build/test-fsave-img build/fixtures/fixtures.json
+	rm -rf build/out && mkdir -p build/out
+	./build/test-fsave-img
+
+sanitize-fsave-img: build/test-fsave-img-sanitize build/fixtures/fixtures.json
+	rm -rf build/out && mkdir -p build/out
+	./build/test-fsave-img-sanitize
+
+build/test-fsave-img: test_fsave_img.c $(FSAVE_APP) $(FSAVE_HEADERS) $(HOSTLIB_OBJS) Makefile
+	$(HOST_CC) $(FILEIO_CPPFLAGS) $(FILEIO_CFLAGS) -DKILO_FSAVE_TEST_HOOKS test_fsave_img.c $(FSAVE_APP) $(HOSTLIB_OBJS) $(WRAPS) -o $@
+
+build/test-fsave-img-sanitize: test_fsave_img.c $(FSAVE_APP) $(FSAVE_HEADERS) $(HOSTLIB_SAN_OBJS) Makefile
+	$(HOST_CC) $(FILEIO_CPPFLAGS) $(FILEIO_CFLAGS) $(SAN) -DKILO_FSAVE_TEST_HOOKS test_fsave_img.c $(FSAVE_APP) $(HOSTLIB_SAN_OBJS) $(WRAPS) -o $@
+
+# FIO-SAVE I2: pure fsave.c helpers (path rules, raw validation, snapshot
+# checks, fence) with synthetic inputs.
+UNIT_SOURCES = test_fsave_unit.c ../fsave.c ../fileio.c ../docid.c ../editor.c
+
+.PHONY: test-fsave-unit sanitize-fsave-unit
+test-fsave-unit: build/test-fsave-unit
+	./build/test-fsave-unit
+
+sanitize-fsave-unit: build/test-fsave-unit-sanitize
+	./build/test-fsave-unit-sanitize
+
+build/test-fsave-unit: $(UNIT_SOURCES) $(FSAVE_HEADERS) Makefile
+	mkdir -p build
+	$(HOST_CC) $(FILEIO_CPPFLAGS) $(FILEIO_CFLAGS) $(UNIT_SOURCES) -o $@
+
+build/test-fsave-unit-sanitize: $(UNIT_SOURCES) $(FSAVE_HEADERS) Makefile
+	mkdir -p build
+	$(HOST_CC) $(FILEIO_CPPFLAGS) $(FILEIO_CFLAGS) $(SAN) $(UNIT_SOURCES) -o $@
+
+# FIO-SAVE I3/I4: integrated Save As / Open / Quit / overflow scenarios with
+# the real kmain, a scripted terminal and the REAL fat_io_lib over images.
+SAVE_APP = ../main.c ../terminal.c ../editor.c ../prompt.c ../open.c ../save.c ../fsave.c ../fileio.c ../docid.c
+SAVE_SOURCES = test_save.c ansi.c hostsd.c $(SAVE_APP)
+SAVE_WRAPS = -Wl,--wrap=fl_shutdown,--wrap=fl_last_error,--wrap=fl_fwrite,--wrap=fl_last_rollback_error
+SAVE_HEADERS = ansi.h hostsd.h ../editor.h ../terminal.h ../prompt.h ../open.h ../save.h ../fsave.h ../fileio.h ../docid.h
+
+.PHONY: test-save sanitize-save test-save-i3
+test-save: build/test-save build/fixtures/fixtures.json
+	./build/test-save
+
+sanitize-save: build/test-save-sanitize build/fixtures/fixtures.json
+	./build/test-save-sanitize
+
+test-save-i3: build/test-save-i3 build/fixtures/fixtures.json
+	./build/test-save-i3
+
+build/test-save: $(SAVE_SOURCES) $(SAVE_HEADERS) $(HOSTLIB_OBJS) Makefile
+	$(HOST_CC) $(CPPFLAGS) $(CFLAGS) -DKILO_FSAVE_TEST_HOOKS $(SAVE_SOURCES) $(HOSTLIB_OBJS) $(SAVE_WRAPS) -o $@
+
+build/test-save-i3: $(SAVE_SOURCES) $(SAVE_HEADERS) $(HOSTLIB_OBJS) Makefile
+	$(HOST_CC) $(CPPFLAGS) $(CFLAGS) -DKILO_FSAVE_TEST_HOOKS -DKILO_TEST_I3_ONLY $(SAVE_SOURCES) $(HOSTLIB_OBJS) $(SAVE_WRAPS) -o $@
+
+build/test-save-sanitize: $(SAVE_SOURCES) $(SAVE_HEADERS) $(HOSTLIB_SAN_OBJS) Makefile
+	$(HOST_CC) $(CPPFLAGS) $(CFLAGS) $(SAN) -DKILO_FSAVE_TEST_HOOKS $(SAVE_SOURCES) $(HOSTLIB_SAN_OBJS) $(SAVE_WRAPS) -o $@
+
+# FIO-SAVE I1-I4-R1: focused regression tests for RV-I1I4-01..05 (REAL and
+# clearly labelled DOUBLE cases). NEGCTRL_DIR may point to the original
+# I1-I4 candidate sources for the negative control (-DKILO_R1_NEGCONTROL).
+R1_WRAPS = $(WRAPS),--wrap=fl_fwrite
+R1_APP = ../fsave.c ../fileio.c ../docid.c ../editor.c hostsd.c
+
+.PHONY: test-fsave-r1 sanitize-fsave-r1
+test-fsave-r1: build/test-fsave-r1 build/fixtures/fixtures.json
+	./build/test-fsave-r1
+
+sanitize-fsave-r1: build/test-fsave-r1-sanitize build/fixtures/fixtures.json
+	./build/test-fsave-r1-sanitize
+
+build/test-fsave-r1: test_fsave_r1.c $(R1_APP) $(FSAVE_HEADERS) $(HOSTLIB_OBJS) Makefile
+	$(HOST_CC) $(FILEIO_CPPFLAGS) $(FILEIO_CFLAGS) -DKILO_FSAVE_TEST_HOOKS test_fsave_r1.c $(R1_APP) $(HOSTLIB_OBJS) $(R1_WRAPS) -o $@
+
+build/test-fsave-r1-sanitize: test_fsave_r1.c $(R1_APP) $(FSAVE_HEADERS) $(HOSTLIB_SAN_OBJS) Makefile
+	$(HOST_CC) $(FILEIO_CPPFLAGS) $(FILEIO_CFLAGS) $(SAN) -DKILO_FSAVE_TEST_HOOKS test_fsave_r1.c $(R1_APP) $(HOSTLIB_SAN_OBJS) $(R1_WRAPS) -o $@

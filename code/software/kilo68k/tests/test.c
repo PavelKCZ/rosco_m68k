@@ -47,6 +47,10 @@ static int batch_reset_sets, batch_generated, batch_progress_timed;
 static unsigned int batch_prefix, batch_show, batch_report_prefix, batch_cases;
 /* RX02 one-byte releases at successive service opportunities; no clock model. */
 static int batch_stagger, batch_stagger_session;
+/* FIO-SAVE (delta D-I3-01): quit confirmation frames seen in batch runs */
+static int batch_quit_dialogs;
+/* FIO-SAVE I4 (delta D-I4-01): recovery frames after a FIFO overflow */
+static int batch_overrun_frames;
 static unsigned int batch_stagger_calls;
 static unsigned int batch_render_prefix;
 static int batch_render_failed;
@@ -258,7 +262,10 @@ static const char *line_text(uint32_t index) {
 static uint32_t line_len(uint32_t index) { return line_len_at(line_start_of(index)); }
 
 static void check_editor_screen(void) {
-    static const char warning[] = "RAM ONLY - Ctrl-Q exits immediately and discards all text.";
+    /* FIO-SAVE (delta D-I1-04): the M2.3 RAM-only warning became the file
+     * line of an unnamed document (S1-R2 §12.5, finding F-5). */
+    const char *warning = e.dirty ? "NEW TEXT (NOT SAVED) - ^W save as  ^O open  ^Q quit"
+                                  : "NEW TEXT - ^W save as  ^O open  ^Q quit";
     char status[128];
     const char *diagnostic;
     int length;
@@ -279,7 +286,7 @@ static void check_editor_screen(void) {
              (unsigned long)editor_length(&e), (unsigned long)e.capacity, diagnostic);
     assert(length >= 0 && length <= 76);
     memcpy(expected_screen[23], status, (unsigned int)length);
-    memcpy(expected_screen[24], warning, sizeof(warning) - 1);
+    memcpy(expected_screen[24], warning, strlen(warning));
     assert(memcmp(screen.cells, expected_screen, sizeof(expected_screen)) == 0);
     assert(screen.row == e.cy - e.rowoff + 1U);
     assert(screen.col == e.cx - e.coloff + 1U);
@@ -1199,6 +1206,9 @@ static void lifecycle_tests(void) {
     input[input_length++] = 'a'; input[input_length++] = 'b';
     input[input_length++] = 13; input[input_length++] = 10;
     input[input_length++] = 'x'; input[input_length++] = 17;
+    /* FIO-SAVE (delta D-I3-01): a dirty document needs an explicit y after
+     * the idle gap that ends the quit boundary (HOLD) */
+    input[input_length++] = -1; input[input_length++] = 'y';
     assert(kmain() == 0 && restores == 1 && unbinds == 1);
     assert(strstr(output, "Row 2/2 Col 1/1 Used 4/131072 | READY"));
     puts("PASS lifecycle: I/O errors, partial writes, timeout without redraw and cleanup");
@@ -1278,16 +1288,31 @@ static void transport_tests(void) {
     input[input_length++] = 'z'; read_expected('z');
     assert(terminal_close(0) == 0);
 
-    /* Overflow across an escape prefix is fatal, including queued Ctrl-Q. */
+    /* FIO-SAVE I4 (delta D-I4-01): the software FIFO overflow is recoverable, not fatal. */
+    /* Overflow across an escape prefix: the queued input (incl. the partial
+     * ESC [ A and the overflowing Ctrl-Q) is dropped, the frame completes,
+     * HOLD follows, an OVERRUN is reported until acknowledged, and input
+     * resumes after an idle gap without any stale key. */
     reset_io(); assert(terminal_open() == 0);
     for (int i = 0; i < 510; ++i) arrive('x', 0);
     arrive(27, 0); arrive('[', 0); arrive('A', 0); arrive(17, 0);
-    assert(terminal_write("abcdefghijklmnopqrstuvwxyz0123456789", 36) == -1);
-    assert(arrival_at == 513 && writes == 32); /* 16-byte pump budget. */
-    assert(terminal_read_key(&k) == -1 && k == KEY_NONE);
-    int old_writes = writes;
-    assert(terminal_write("x", 1) == -1 && writes == old_writes);
-    assert(terminal_close(0) == 1 && restores == 1 && unbinds == 1);
+    assert(terminal_write("abcdefghijklmnopqrstuvwxyz0123456789", 36) == 0);
+    /* the 513th byte ('A') overflows; the Ctrl-Q after it lands in HOLD */
+    assert(arrival_at == 514 && writes == 36);
+    assert(terminal_overrun_pending());
+    assert(terminal_read_input(&k) == TERMINAL_INPUT_OVERRUN && k == KEY_NONE);
+    assert(terminal_poll_input(&k) == TERMINAL_INPUT_OVERRUN && k == KEY_NONE);
+    assert(terminal_read_key(&k) == 0 && k == KEY_NONE);
+    terminal_overrun_ack();
+    input[input_length++] = 'q';              /* HOLD: ignored, no Ctrl-Q survived */
+    input[input_length++] = -1;               /* idle gap ends HOLD */
+    input[input_length++] = 'z';
+    assert(terminal_read_key(&k) == 0 && k == KEY_NONE);   /* queued Ctrl-Q: HOLD */
+    assert(terminal_read_key(&k) == 0 && k == KEY_NONE);   /* 'q': HOLD */
+    assert(terminal_read_key(&k) == 0);                    /* idle gap */
+    read_expected('z');
+    assert(terminal_write("x", 1) == 0);
+    assert(terminal_close(0) == 0 && restores == 1 && unbinds == 1);
     assert(strstr(output, "\033[?25h") && !polling);
 
     /* Fail polling entry and timed restoration separately. Both attempt
@@ -1419,11 +1444,13 @@ static void rx_service_tests(void) {
     assert(terminal_close(0) == 0);
     reset_io(); assert(terminal_open() == 0); full_fixture(); before = e;
     for (int i = 0; i < 513; ++i) arrive_service('x', 1);
-    assert(editor_render(&e) == -1 && writes == 0 && output_length == 0);
+    /* FIO-SAVE I4 (delta D-I4-01): the software FIFO overflow is recoverable, not fatal. */
+    assert(editor_render(&e) == 0 && writes > 0);          /* the frame is sent */
     assert(memcmp(&e, &before, sizeof(e)) == 0);
-    assert(terminal_read_key(&k) == -1 && !polling);
-    assert(terminal_service_rx() == -1);
-    assert(terminal_close(1) == 1 && restores == 1 && unbinds == 1);
+    assert(terminal_overrun_pending() && terminal_read_key(&k) == 0 && !polling);
+    terminal_overrun_ack();
+    assert(terminal_service_rx() == 0);
+    assert(terminal_close(0) == 0 && restores == 1 && unbinds == 1);
 
     /* Entry/restore failures at EVERY full-frame construction service.
      * Not even a frame prefix may be transmitted. */
@@ -1822,8 +1849,10 @@ static void rxfix2_tests(void) {
         }
     }
 
-    /* Software FIFO: 512 bytes arriving during a long move fit; 513 are a
-     * fatal overflow during the move, with no insert and no output. */
+    /* Software FIFO: 512 bytes arriving during a long move fit; 513 overflow
+     * during the move. FIO-SAVE I4 (delta D-I4-01): the software FIFO overflow is recoverable, not fatal.
+     * The key completes (the gap move keeps the text consistent), the queued
+     * bytes are dropped and the overrun is reported. */
     for (int over = 0; over <= 1; ++over) {
         reset_io(); assert(terminal_open() == 0);
         move_doc(16384, 0, 0);
@@ -1836,11 +1865,14 @@ static void rxfix2_tests(void) {
             for (int b = 0; b < 512; ++b) read_expected('x');
             assert(terminal_close(0) == 0);
         } else {
-            assert(editor_key(&e, 'Q') == -1);
-            assert(same_text() && e.cx == before.cx && editor_check(&e) == 0);
-            assert(editor_render(&e) == -1 && writes == old_writes);
-            int k; assert(terminal_read_key(&k) == -1);
-            assert(terminal_close(1) == 1 && restores == 1 && unbinds == 1);
+            int k;
+            assert(editor_key(&e, 'Q') == 1 && editor_check(&e) == 0);
+            model_insert(0, 'Q'); assert(text_is_model());
+            assert(terminal_overrun_pending());
+            assert(terminal_read_key(&k) == 0 && k == KEY_NONE);   /* no 'x' replayed */
+            terminal_overrun_ack();
+            assert(editor_render(&e) == 0 && writes > old_writes);
+            assert(terminal_close(0) == 0 && restores == 1 && unbinds == 1);
         }
         ++cases;
     }
@@ -1896,12 +1928,14 @@ static void diagnostic_tests(void) {
 
     reset_io(); assert(terminal_open() == 0); assert(terminal_diag_reset() == 0);
     for (int i = 0; i < 513; ++i) arrive('a', 0);
-    assert(terminal_write("abcdefghijklmnopqrstuvwxyz0123456789", 36) == -1);
+    /* FIO-SAVE I4 (delta D-I4-01): the software FIFO overflow is recoverable, not fatal. */
+    assert(terminal_write("abcdefghijklmnopqrstuvwxyz0123456789", 36) == 0);
     terminal_diag_snapshot(&snap, 0);
     assert(snap.rx_poll == 513 && snap.enqueued == 512 && snap.fifo_peak == 512);
-    assert(snap.overflows == 1 && snap.transport_error == 1);
-    assert(terminal_read_key(&k) == -1);
-    assert(terminal_close(1) == 1);
+    assert(snap.overflows == 1 && snap.transport_error == 0 && snap.fifo_pending == 0);
+    assert(terminal_read_key(&k) == 0 && terminal_overrun_pending());
+    terminal_overrun_ack();
+    assert(terminal_close(0) == 0);
 
     reset_io(); assert(terminal_open() == 0); assert(terminal_diag_reset() == 0);
     rx_failure = -1;
@@ -1923,6 +1957,7 @@ static void diagnostic_tests(void) {
     input[input_length++] = 18;
     for (int i = 0; i < 100; ++i) input[input_length++] = '0' + i % 10;
     input[input_length++] = 20; input[input_length++] = 17;
+    input[input_length++] = -1; input[input_length++] = 'y';   /* FIO-SAVE D-I3-01 */
     assert(kmain() == 0);
     terminal_diag_snapshot(&snap, 0);
     assert(snap.rx_direct == 101 && snap.rx_poll == 0);
@@ -1935,6 +1970,7 @@ static void diagnostic_tests(void) {
     reset_io(); input[input_length++] = 18;
     for (int i = 0; i < 257; ++i) input[input_length++] = 'a';
     input[input_length++] = 20; input[input_length++] = 17;
+    input[input_length++] = -1; input[input_length++] = 'y';   /* FIO-SAVE D-I3-01 */
     assert(kmain() == 0);
     terminal_diag_snapshot(&snap, 0);
     assert(snap.delivered == 257 && snap.accepted == 257 && snap.rx_direct == 258);
@@ -1945,6 +1981,7 @@ static void diagnostic_tests(void) {
     input[input_length++] = 'b'; input[input_length++] = 'c';
     input[input_length++] = 20; input[input_length++] = 'z';
     input[input_length++] = 20; input[input_length++] = 17;
+    input[input_length++] = -1; input[input_length++] = 'y';   /* FIO-SAVE D-I3-01 */
     assert(kmain() == 0);
     terminal_diag_snapshot(&snap, 0);
     assert(snap.delivered == 3 && snap.accepted == 3 && snap.rx_direct == 5);
@@ -2229,9 +2266,14 @@ static void api_error_and_wrapper_tests(void) {
 
     api_begin(); shared_input = 0;
     for (int i = 0; i < 513; ++i) arrive('a', 0);
-    assert(terminal_write("abcdefghijklmnopqrstuvwxyz0123456789", 36) == -1);
-    api_latched();
-    API_COUNTS(0, 513, 512, 512, 512, 1, 1); api_end(1);
+    /* FIO-SAVE I4 (delta D-I4-01): the software FIFO overflow is recoverable, not fatal. */
+    assert(terminal_write("abcdefghijklmnopqrstuvwxyz0123456789", 36) == 0);
+    shared_input = 1;
+    api_expect(0, API_NO_BYTE, TERMINAL_INPUT_OVERRUN, KEY_NONE);
+    api_expect(1, API_NO_BYTE, TERMINAL_INPUT_OVERRUN, KEY_NONE);
+    terminal_overrun_ack();
+    api_expect(1, 'a', TERMINAL_INPUT_PROGRESS, KEY_NONE);      /* HOLD: ignored */
+    API_COUNTS(1, 513, 512, 512, 0, 1, 0); api_end(0);   /* + the direct HOLD byte */
 
     api_begin();
     const int bytes[] = {-1,27,'[','A','x',-2};
@@ -2287,7 +2329,7 @@ static void batch_before_rx(int poll) {
     if (!poll && !batch_reset_pending &&
         (batch_kind == B_ESC_TIMEOUT || batch_kind == B_DISCARD || batch_kind == B_QUIET) &&
         input_at == batch_first_end && shared_available == batch_first_end)
-        shared_available = input_length - 1; /* Explicit timeout + continuation. */
+        shared_available = input_length - 3; /* Explicit timeout + continuation (FIO-SAVE D-I3-01: before Ctrl-Q, gap, y). */
     if (!poll && batch_kind == B_PROGRESS && input_at >= batch_start) {
         assert(input_at - batch_start == 64 * batch_progress_timed);
         ++batch_progress_timed;
@@ -2354,11 +2396,16 @@ static void batch_frame_complete(void) {
                 memset(newlines, '\n', count);
                 assert(editor_load(&e, newlines, count) == 0);
                 assert(editor_goto(&e, count, 0) == 0);
+                /* FIO-SAVE (D-I1-04): the typed newlines made kmain's
+                 * document dirty; the row-25 line shows it. */
+                e.dirty = 1;
                 assert(poll_sessions == base);
                 invariants();
             }
             break;
-        case B_RESET_EDIT: break; /* a, Backspace => empty, still dirty. */
+        case B_RESET_EDIT: /* a, Backspace => empty, still dirty. */
+            e.dirty = 1;    /* FIO-SAVE (D-I1-04): row 25 shows the dirty state */
+            break;
         case B_RESET_DIRTY:
             batch_model_key('a');
             if (batch_frames == 3) batch_model_key('b');
@@ -2403,6 +2450,29 @@ static void batch_observe_tx(const void *data, unsigned int count) {
             ++batch_reports;
         }
         batch_show = c == show[batch_show] ? batch_show + 1U : (c == 27 ? 1U : 0U);
+        if (batch_show == sizeof(show) - 1U && batch_frame_open &&
+            memcmp(screen.cells[24], "INPUT OVERRUN", 13) == 0) {
+            /* FIO-SAVE I4 (D-I4-01): the recovery redraw after an overflow
+             * shows the overrun message; it is checked in batch_run. */
+            batch_show = 0;
+            batch_frame_open = 0;
+            --batch_started;
+            ++batch_overrun_frames;
+            shared_available = input_length;
+            continue;
+        }
+        if (batch_show == sizeof(show) - 1U && batch_frame_open &&
+            memcmp(screen.cells[24], "Unsaved changes.", 16) == 0) {
+            /* FIO-SAVE (D-I3-01): Ctrl-Q on a dirty document shows the quit
+             * confirmation; it is not an editor frame of the batch model.
+             * Release the scripted idle gap and the explicit 'y'. */
+            batch_show = 0;
+            batch_frame_open = 0;
+            --batch_started;
+            ++batch_quit_dialogs;
+            shared_available = input_length;
+            continue;
+        }
         if (batch_show == sizeof(show) - 1U) {
             batch_show = 0;
             if (batch_frame_open) {
@@ -2423,6 +2493,8 @@ static void batch_prepare(enum batch_case kind) {
     batch_reset_sets = batch_generated = batch_progress_timed = 0;
     batch_stagger = batch_stagger_session = 0;
     batch_stagger_calls = 0;
+    batch_quit_dialogs = 0;
+    batch_overrun_frames = 0;
     batch_render_prefix = 0;
     batch_render_failed = 0;
     batch_start = batch_reset_pending = 0;
@@ -2488,6 +2560,7 @@ static void batch_prepare(enum batch_case kind) {
         batch_target_frames = 3; break;
     case B_QUIT:
         batch_add('a'); batch_add('b'); batch_add(17); batch_add('z');
+        batch_add(-1); batch_add('y');      /* FIO-SAVE (D-I3-01) */
         batch_target_frames = 1; break;
     case B_RX_ERROR: batch_add('a'); batch_add(-2); batch_target_frames = 1; break;
     case B_POLL_ENTRY: case B_POLL_RESTORE:
@@ -2496,6 +2569,9 @@ static void batch_prepare(enum batch_case kind) {
         batch_add('a'); batch_target_frames = 1; break;
     case B_OVERFLOW:
         for (int i = 0; i < 64; ++i) batch_add('a');
+        /* FIO-SAVE I4 (D-I4-01): after the recovery an idle gap ends HOLD,
+         * then the dirty quit is confirmed */
+        batch_add(-1); batch_add(17); batch_add(-1); batch_add('y');
         batch_target_frames = 1; break;
     case B_RESET: batch_add('x'); batch_add(20); batch_target_frames = 1; break;
     case B_RESET_FIFO: batch_add(18); batch_add('x'); break;
@@ -2508,11 +2584,16 @@ static void batch_prepare(enum batch_case kind) {
     case B_REPORT_ERROR:
         batch_add('a'); batch_add(20); batch_target_frames = 1; break;
     }
-    int error = (kind >= B_RX_ERROR && kind <= B_OVERFLOW) || kind == B_REPORT_ERROR;
-    if (!error && kind != B_QUIT) batch_add(17);
-    batch_first_end = input_length - (!error && kind != B_QUIT ? 1 : 0);
+    int error = (kind >= B_RX_ERROR && kind < B_OVERFLOW) || kind == B_REPORT_ERROR;
+    if (!error && kind != B_QUIT && kind != B_OVERFLOW) batch_add(17);
+    batch_first_end = input_length - (!error && kind != B_QUIT && kind != B_OVERFLOW ? 1 : 0);
+    if (kind == B_OVERFLOW) batch_first_end = input_length - 4;
+    if (kind == B_QUIT) batch_first_end = input_length - 2;
+    /* FIO-SAVE (D-I3-01): an explicit y after an idle gap confirms the
+     * quit of a dirty document (unused when the document is clean) */
+    if (!error && kind != B_QUIT && kind != B_OVERFLOW) { batch_add(-1); batch_add('y'); }
     if (kind == B_PROGRESS || kind == B_NOOPS || kind == B_SNAPSHOT || kind == B_RESET)
-        batch_first_end = input_length; /* Quit/report is part of this stream. */
+        batch_first_end = input_length - (error ? 0 : 2); /* Quit/report is part of this stream. */
     if (kind == B_ESC_BOUNDARY || kind == B_SS3_BOUNDARY)
         batch_first_end = batch_start + 64;
     if (kind == B_CSI_EMPTY || kind == B_SS3_EMPTY) batch_first_end = batch_start + 5;
@@ -2528,7 +2609,7 @@ static void batch_prepare(enum batch_case kind) {
 
 static void batch_run(enum batch_case kind) {
     batch_prepare(kind);
-    int failed = (kind >= B_RX_ERROR && kind <= B_OVERFLOW) || kind == B_REPORT_ERROR;
+    int failed = (kind >= B_RX_ERROR && kind < B_OVERFLOW) || kind == B_REPORT_ERROR;
     assert(kmain() == failed);
     assert(batch_frames == batch_target_frames && batch_started == batch_target_frames);
     assert(!batch_frame_open && !screen.error && screen.visible);
@@ -2541,14 +2622,19 @@ static void batch_run(enum batch_case kind) {
     if (kind == B_PROGRESS) assert(batch_progress_timed >= 1);
     /* z may be prefetched, but must not be dispatched after Ctrl-Q. */
     if (kind == B_QUIT) assert(input_at >= batch_start + 3);
-    if (kind == B_OVERFLOW) assert(batch_generated > 0 && batch_generated <= 513);
+    if (kind == B_OVERFLOW) {
+        /* FIO-SAVE I4 (D-I4-01): one recovery frame, then a confirmed quit */
+        assert(batch_generated > 0 && batch_generated <= 513);
+        assert(batch_overrun_frames == 1 && batch_quit_dialogs == 1);
+    } else assert(batch_overrun_frames == 0);
     if (failed && kind != B_REPORT_ERROR) assert(batch_reports == 0);
 #ifdef KILO_RX_DIAGNOSTICS
     static struct terminal_rx_diagnostics result;
     terminal_diag_snapshot(&result, 0);
     if (kind == B_130) {
         assert(result.delivered == 130 && result.accepted == 130);
-        assert(result.rx_direct + result.rx_poll == 131);
+        /* FIO-SAVE (D-I3-01): + the 'y' that confirms the dirty quit */
+        assert(result.rx_direct + result.rx_poll == 132);
         assert(result.enqueued == result.rx_poll && result.fifo_peak <= 512);
         assert(result.fifo_pending == 0 && !result.overflows && !result.transport_error);
     }
@@ -2563,11 +2649,12 @@ static void batch_run(enum batch_case kind) {
         /* Services interleave enqueue and dequeue, so overflow can occur
          * before the 64-byte boundary. Check conservation, not old timing. */
         assert(result.delivered > 0 && result.delivered < 64);
-        assert(result.accepted == result.delivered && result.rx_direct == 1);
-        assert(result.rx_poll == 63U + (unsigned int)batch_generated);
-        assert(result.rx_poll == result.enqueued + 1 && result.overflows == 1);
-        assert(result.enqueued == 512U + result.delivered - 1U);
-        assert(result.fifo_peak == 512 && result.transport_error);
+        /* FIO-SAVE I4 (D-I4-01): the recovery adds timed reads (gap, Ctrl-Q, y) */
+        assert(result.accepted == result.delivered && result.rx_direct >= 1);
+        /* FIO-SAVE I4 (D-I4-01): recoverable; the generated stream that
+         * follows the overflow lands in HOLD and is ignored */
+        assert(result.overflows == 1 && !result.transport_error && result.fifo_peak == 512);
+        assert(result.rx_poll >= 63U + (unsigned int)batch_generated - 1U);
     }
     if (kind == B_LONG_LINE) assert(result.delivered == 259 && result.accepted == 259);
     if (kind == B_RESET || kind == B_SNAPSHOT || kind == B_REPORT_ERROR) {
@@ -2631,6 +2718,7 @@ static void batch_rx_tests(void) {
     input_length = batch_start;
     batch_add(10); batch_add(18); batch_add('x'); batch_add(20); batch_add(17);
     batch_first_end = input_length;
+    batch_add(-1); batch_add('y');      /* FIO-SAVE (D-I3-01): confirm the dirty quit */
     assert(kmain() == 0 && batch_frames == 1 && batch_reports == 1);
     static struct terminal_rx_diagnostics result;
     terminal_diag_snapshot(&result, 0);

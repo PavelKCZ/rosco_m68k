@@ -185,12 +185,33 @@ void *fl_fopen(const char *path, const char *mode) {
         }
     return NULL;
 }
-int fl_is_dir(const char *path) {
+/* FIO-SAVE I1: Open classifies with fl_lookup (LEGACY_READ) before fl_fopen;
+ * fl_is_dir is no longer used. */
+static int lookup_error;
+int fl_lookup(const char *path, int policy, struct fl_lookup_result *out) {
     int i;
+    assert(policy == FL_LOOKUP_LEGACY_READ);
+    memset(out, 0, sizeof(*out));
+    if (!attached) { lookup_error = FL_ERR_NOT_MOUNTED; return -1; }
+    lookup_error = FL_OK;
     for (i = 0; i < entries; ++i)
-        if (volume[i].is_dir && strcmp(volume[i].name, path) == 0) return 1;
+        if (strcmp(volume[i].name, path) == 0) {
+            out->kind = volume[i].is_dir ? FL_LOOKUP_DIR : FL_LOOKUP_FILE;
+            out->size = volume[i].size;
+            return 0;
+        }
+    out->kind = FL_LOOKUP_NONE;
     return 0;
 }
+int fl_last_error(void) { return lookup_error; }
+/* FIO-SAVE: the Save path is linked but not used by these Open tests */
+bool SD_write_block(SDCard *sd, uint32_t block, void *buf) { (void)sd; (void)block; (void)buf; abort(); }
+uint32_t SD_get_size(SDCard *sd) { (void)sd; abort(); }
+void *fl_fcreate(const char *path) { (void)path; abort(); }
+int fl_fwrite(const void *d, int s, int c, void *f) { (void)d; (void)s; (void)c; (void)f; abort(); }
+void fl_shutdown(void) { abort(); }
+int fl_get_geometry(struct fl_geometry *out) { (void)out; abort(); }
+int fl_last_rollback_error(void) { abort(); }
 int fl_fclose(void *f) { assert(f == &handle && open_handles == 1); --open_handles; ++closes; return 0; }
 int fl_fseek(void *f, long offset, int origin) {
     assert(f == &handle && offset == 0);
@@ -261,8 +282,12 @@ static void type(const char *s) { while (*s) push((unsigned char)*s++); }
 #define ENTER 13
 #define BS 8
 
-/* Run kmain over the script; the script must end the session. */
+/* Run kmain over the script; the script must end the session.
+ * FIO-SAVE (delta D-I3-01): a final Ctrl-Q on a dirty document now asks
+ * "Unsaved changes. Discard them and quit? (y/n)"; an idle gap and an
+ * explicit y confirm it (unused when the document is clean). */
 static void run(void) {
+    push(GAP); push('y');
     assert(kmain() == 0);
     assert(open_handles == 0 && opens == closes);
     assert(screen.wraps == 0 && screen.scrolls == 0 && screen.bottom_right_writes == 0);
@@ -279,7 +304,15 @@ static const char *row_of(unsigned int f, unsigned int r) {
     return text;
 }
 
-static unsigned int last(void) { assert(frame_count); return frame_count - 1; }
+/* Last editor frame. FIO-SAVE (D-I3-01): trailing quit-confirmation frames
+ * of the final Ctrl-Q are skipped; they are checked by test_save.c. */
+static unsigned int last(void) {
+    unsigned int f;
+    assert(frame_count);
+    f = frame_count - 1;
+    while (f > 0 && strncmp(frames[f].rows[24], "Unsaved changes.", 16) == 0) --f;
+    return f;
+}
 
 /* Index of the first frame whose row 25 starts with prefix, at or after from. */
 static unsigned int find25(unsigned int from, const char *prefix) {
@@ -326,7 +359,9 @@ static const char *crc_message(uint32_t size, const char *raw, uint32_t raw_len,
     return text;
 }
 
-static const char warning[] = "RAM ONLY - Ctrl-Q exits immediately and discards all text.";
+/* FIO-SAVE (delta D-I1-04): the RAM-only warning became the unnamed file line. */
+static const char warning[] = "NEW TEXT - ^W save as  ^O open  ^Q quit";
+static const char warning_dirty[] = "NEW TEXT (NOT SAVED) - ^W save as  ^O open  ^Q quit";
 
 /* ---------------- tests ---------------- */
 static void test_decoding(void) {
@@ -373,7 +408,7 @@ static void test_ram_only_rendering(void) {
     reset();
     type("ab"); push(GAP); push(CTRL_Q);
     run();
-    assert(strcmp(row_of(0, 25), warning) == 0 && strcmp(row_of(last(), 25), warning) == 0);
+    assert(strcmp(row_of(0, 25), warning) == 0 && strcmp(row_of(last(), 25), warning_dirty) == 0);
     assert(strcmp(row_of(last(), 1), "ab") == 0);
 }
 
@@ -452,7 +487,7 @@ static void test_success_and_dirty(void) {
     assert(frames[f].row == 1 && frames[f].col == 1);
     /* After the next key: file line, then (MODIFIED) once the text changed. */
     assert(strcmp(row_of(last(), 1), "Zhello") == 0);
-    assert(strcmp(row_of(last(), 25), "FILE /A.TXT (MODIFIED) - Ctrl-Q discards") == 0);
+    assert(strcmp(row_of(last(), 25), "FILE /A.TXT (MODIFIED) - ^W save as  ^O open  ^Q quit") == 0);
     assert(sd_init_calls == 1 && write_null);
 
     /* Navigation only keeps the document clean: no confirmation on reopen. */
@@ -466,7 +501,7 @@ static void test_success_and_dirty(void) {
     push(GAP); push(CTRL_Q);
     run();
     assert(!has25("Discard"));
-    f = find25(0, "FILE /A.TXT - Ctrl-Q discards");
+    f = find25(0, "FILE /A.TXT - ^W save as  ^O open  ^Q quit");
     f = find25(f, "Open file: /A.TXT");
     f = find25(f, "OPENED");
     assert(opens == 2 && sd_init_calls == 1);           /* mount cached */
@@ -656,11 +691,11 @@ static void test_boundary_and_overload(void) {
     /* next frame: Down only (no edit, no other move, clean document) */
     assert(strcmp(row_of(f + 1, 1), "one") == 0 && strcmp(row_of(f + 1, 2), "two") == 0);
     assert(frames[f + 1].row == 2 && frames[f + 1].col == 1);
-    assert(strcmp(row_of(f + 1, 25), "FILE /A.TXT - Ctrl-Q discards") == 0);
+    assert(strcmp(row_of(f + 1, 25), "FILE /A.TXT - ^W save as  ^O open  ^Q quit") == 0);
     assert(strcmp(row_of(f + 1, 24), "Row 2/2 Col 0/3 Used 7/131072 | READY") == 0);
     /* then Delete removes 't' and marks the document modified */
     assert(strcmp(row_of(f + 2, 2), "wo") == 0 && frames[f + 2].row == 2 && frames[f + 2].col == 1);
-    assert(strcmp(row_of(f + 2, 25), "FILE /A.TXT (MODIFIED) - Ctrl-Q discards") == 0);
+    assert(strcmp(row_of(f + 2, 25), "FILE /A.TXT (MODIFIED) - ^W save as  ^O open  ^Q quit") == 0);
     assert(f + 2 == last() - 1U || f + 2 == last());
 
     /* Polling EMPTY results inside HOLD (LATE markers between the bytes)
@@ -714,7 +749,7 @@ static void test_boundary_and_overload(void) {
     f = find25(0, "OPEN FAILED: CANNOT OPEN FILE; TEXT UNCHANGED");
     assert(strcmp(row_of(f, 1), "abc") == 0 && frames[f].col == 4);
     assert(strcmp(row_of(last(), 1), "ab") == 0 && frames[last()].col == 3);
-    assert(strcmp(row_of(last(), 25), warning) == 0);   /* no file name yet */
+    assert(strcmp(row_of(last(), 25), warning_dirty) == 0);   /* no file name yet */
 
     /* Unlimited burst during a 40-chunk Open: the service callback empties
      * the FIFO after every pump and the drain absorbs the rest; no overflow,
@@ -732,9 +767,10 @@ static void test_boundary_and_overload(void) {
     for (f = 0; f < frame_count; ++f) assert(strchr(frames[f].rows[0], 'x') == NULL);
 
     /* Overload after the boundary (input faster than the editor consumes it,
-     * no idle gap): the existing M2.3 policy applies, the 512-byte FIFO
-     * overflows and the editor exits safely with an error. It never edits the
-     * document and never hangs. */
+     * no idle gap). FIO-SAVE I4 (delta D-I4-01): the 512-byte FIFO overflow
+     * is recoverable: the queued bytes are dropped, HOLD ignores the rest of
+     * the burst, the overrun is shown, and after the idle gap Ctrl-Q exits
+     * the clean document normally. The document is never edited. */
     reset();
     unlimited = 1;
     add("/A.TXT", "abc", 3);
@@ -743,11 +779,12 @@ static void test_boundary_and_overload(void) {
     for (i = 0; i < 3000; ++i) inject[inject_length++] = 'x';
     push(CTRL_O); push(GAP); type("/A.TXT"); push(ENTER);
     push(GAP); push(CTRL_Q);
-    assert(kmain() == 1);
+    assert(kmain() == 0);
     assert(open_handles == 0 && opens == closes);
-    /* The overflow already happens while the result frame is sent (RX is
-     * pumped after every transmitted byte); the fatal exit is reported. */
-    assert(strncmp(screen.cells[24], "Kilo68k: error; RAM text discarded", 34) == 0);
+    /* the overflow happens while the parser holds after Open (HOLD): the
+     * dropped bytes would be ignored anyway, so it is coalesced silently */
+    assert(!has25("INPUT OVERRUN"));
+    assert(strncmp(screen.cells[24], "Kilo68k: exited (text unchanged since Open)", 43) == 0);
     for (f = 0; f < frame_count; ++f) assert(strchr(frames[f].rows[0], 'x') == NULL);
 }
 
@@ -783,8 +820,9 @@ static void test_long_paths(void) {
     {
         const char *r25 = row_of(last(), 25);
         assert(strncmp(r25, "FILE ...", 8) == 0 && strlen(r25) <= 79);
-        assert(strstr(r25, longname + 99 - 42) == r25 + 8);
-        assert(strstr(r25, " (MODIFIED) - Ctrl-Q discards") != NULL);
+        /* FIO-SAVE (D-I1-04): the name room is 79 - 5 - 11 - 31 = 32 */
+        assert(strstr(r25, longname + 99 - 29) == r25 + 8);
+        assert(strstr(r25, " (MODIFIED) - ^W save as  ^O open  ^Q quit") != NULL);
     }
 }
 
@@ -810,8 +848,9 @@ static void test_frame_bound(void) {
     capture_length = 0;
     assert(editor_render(&e) == 0);
     with = capture_length;
-    /* Row 25 text grows from 58 to 79 characters; the cursor CUP keeps its size. */
-    assert(with == base + 21U && with <= EDITOR_FRAME_BOUND);
+    /* Row 25 text grows from the unnamed file line (FIO-SAVE D-I1-04: 39
+     * characters, was 58) to 79 characters; the cursor CUP keeps its size. */
+    assert(with == base + (79U - (unsigned int)strlen(warning)) && with <= EDITOR_FRAME_BOUND);
     assert(strncmp(frames[last()].rows[24], long_message, 79) == 0 && frames[last()].rows[24][79] == ' ');
     assert(frames[last()].row == 25 && frames[last()].col == 80 && screen.bottom_right_writes == 0);
     /* A non-printable message is a render error, never output. */
