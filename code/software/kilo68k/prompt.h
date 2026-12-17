@@ -22,8 +22,10 @@ const char *prompt_line(void);
 void prompt_show(struct editor *e);
 
 /* Path prompt "<label><path>" prefilled with prefill; the result is in
- * prompt_path_text() on PR_ACCEPT. Keys: printable, Backspace, Ctrl-U,
- * Enter (accept), Esc (cancel), Ctrl-Q (PR_QUIT). */
+ * prompt_path_text() on PR_ACCEPT. Keys (Stage 1, lineedit.h): printable
+ * insert at the cursor, Left, Right, Home, End, Backspace, Delete, Ctrl-U
+ * (clear), Enter (accept), Esc (cancel), Ctrl-Q (PR_QUIT). Long paths
+ * scroll horizontally; after the first frame only row 25 is redrawn. */
 int prompt_path(struct editor *e, const char *label, const char *prefill);
 const char *prompt_path_text(void);
 /* y/n confirmation: y/Y accept; n/N/Esc cancel; Ctrl-Q PR_QUIT. */

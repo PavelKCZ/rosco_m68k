@@ -826,6 +826,76 @@ static void test_long_paths(void) {
     }
 }
 
+/* Occurrences of s in capture[from, to). */
+static unsigned int count_in_capture(unsigned int from, unsigned int to, const char *s) {
+    unsigned int n = 0, i, len = (unsigned int)strlen(s);
+    for (i = from; i + len <= to; ++i)
+        if (memcmp(capture + i, s, len) == 0) ++n;
+    return n;
+}
+
+static unsigned int find_in_capture(const char *s) {
+    unsigned int i, len = (unsigned int)strlen(s);
+    for (i = 0; i + len <= capture_length; ++i)
+        if (memcmp(capture + i, s, len) == 0) return i;
+    fprintf(stderr, "'%s' not in capture\n", s);
+    abort();
+}
+
+static void esc_seq(const char *s) { push(ESC); type(s); }
+
+/* Stage 1 UI-LINEEDIT: cursor editing in the Open prompt, row-25-only redraws. */
+static void test_lineedit_prompt(void) {
+    static const char text[] = "hello";
+    static char longpath[101];
+    unsigned int f, i, start, end;
+    reset();
+    add("/AB.TXT", text, 5);
+    type("q"); push(GAP);
+    push(CTRL_O); push(GAP); type("y"); push(GAP);
+    type("/XB.TXT"); push(GAP);
+    esc_seq("[H"); esc_seq("[C"); esc_seq("[3~"); type("A"); push(GAP);   /* Home Right Delete A */
+    esc_seq("[D"); push(GAP);                                             /* Left */
+    esc_seq("[F"); push(GAP);                                             /* End */
+    push(ENTER); push(GAP); push(CTRL_Q);
+    run();
+    f = exact25(0, "Open file: /XB.TXT");
+    assert(frames[f].row == 25 && frames[f].col == 19);
+    f = exact25(f, "Open file: /AB.TXT");
+    assert(frames[f].row == 25 && frames[f].col == 14);
+    assert(strcmp(row_of(f, 1), "q") == 0);                 /* document rows untouched */
+    assert(frames[f + 1].col == 13 && frames[f + 2].col == 19);
+    f = exact25(f, crc_message(5, text, 5, text, 5));
+    assert(strcmp(row_of(f, 1), "hello") == 0);
+    /* Between the prompt's first frame and OPENING only row 25 is redrawn. */
+    start = find_in_capture("Open file: /XB.TXT");
+    end = find_in_capture("OPENING");
+    while (memcmp(capture + end, "\033[0m", 4) != 0) --end;             /* OPENING frame start */
+    assert(end > start);
+    assert(count_in_capture(start, end, "\033[0m") == 0);
+    assert(count_in_capture(start, end, "\033[25;1H\033[2K") == 3);
+    assert(count_in_capture(start, end, "\033[1;1H") == 0);
+
+    /* A long path: Home shows its start with a '>' marker; editing at the
+     * start keeps the tail; Enter uses the whole path. */
+    reset();
+    longpath[0] = '/';
+    for (i = 1; i < 100; ++i) longpath[i] = (char)('a' + (int)(i % 26U));
+    longpath[100] = '\0';
+    push(CTRL_O); push(GAP); type(longpath + 1); push(GAP);   /* prefill is "" */
+    esc_seq("[H"); push(GAP);
+    type("/"); push(GAP);
+    push(ENTER); push(GAP); push(CTRL_Q);
+    run();
+    f = find25(0, "Open file: <");                         /* typed to the end */
+    assert(frames[f].col == 79);
+    f = find25(f, "Open file: bcd");                       /* after Home */
+    assert(frames[f].col == 12 && frames[f].rows[24][78] == '>');
+    f = find25(f, "Open file: /bcd");
+    assert(frames[f].col == 13 && frames[f].rows[24][78] == '>');
+    find25(f, "OPEN FAILED: CANNOT OPEN FILE");
+}
+
 static void test_frame_bound(void) {
     static char doc[EDITOR_CAPACITY];
     static char line_buf[2048];
@@ -873,6 +943,7 @@ int main(void) {
     test_input_during_open();
     test_boundary_and_overload();
     test_long_paths();
+    test_lineedit_prompt();
     test_frame_bound();
     printf("open integration tests passed: %u runs\n", cases);
     return 0;

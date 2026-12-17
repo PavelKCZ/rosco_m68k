@@ -1,10 +1,11 @@
 /* Kilo68k shared row-25 prompts (FIO-SAVE I3). BSD-2-Clause; see LICENSE.
- * The input handling is the O2 Open prompt (open.c) moved here unchanged,
- * plus the quit policy and the I4 input-overrun decision. */
+ * The input handling is the O2 Open prompt (open.c), plus the quit policy
+ * and the I4 input-overrun decision. Stage 1: path editing uses lineedit.c. */
 #include <stddef.h>
 #include "prompt.h"
 #include "fileio.h"
 #include "terminal.h"
+#include "lineedit.h"
 
 #define PROMPT_BATCH 64U
 #define PROMPT_ESC (-2)
@@ -13,12 +14,12 @@
 static char line[EDITOR_MESSAGE_MAX + 1U];
 static unsigned int line_length;
 static char path[FIO_PATH_MAX + 1U];
-static unsigned int path_length;
+static struct lineedit edit;
 static const char *label;
 static unsigned int label_length;
 static int discard_confirmed;
 
-void prompt_reset(void) { path_length = 0; path[0] = '\0'; discard_confirmed = 0; }
+void prompt_reset(void) { path[0] = '\0'; discard_confirmed = 0; }
 int prompt_discard_confirmed(void) { return discard_confirmed; }
 
 /* ---- bounded row-25 text ---- */
@@ -111,54 +112,59 @@ static int quit_key(int key) {
     return PR_NONE;
 }
 
+/* Stage 1: path editing is delegated to lineedit; only the decisions stay. */
 static int path_key(int key) {
     if (key == KEY_QUIT) return PR_QUIT;
     if (key == PROMPT_ESC) return PR_CANCEL;
     if (key == KEY_ENTER) return PR_ACCEPT;
-    if (key == KEY_BACKSPACE) {
-        if (path_length) path[--path_length] = '\0';
-    } else if (key == KEY_CLEAR) {
-        path_length = 0;
-        path[0] = '\0';
-    } else if (key >= 32 && key <= 126 && path_length < FIO_PATH_MAX) {
-        path[path_length++] = (char)key;
-        path[path_length] = '\0';
-    }
+    (void)lineedit_key(&edit, key);
     return PR_NONE;
 }
 
-/* "<label>" + the tail of the path that fits, marked with '<' when cut.
- * Line <= 78 characters, cursor column <= 79. */
+/* "<label>" + the lineedit view (markers '<' and '>' when text is hidden).
+ * Line <= 79 characters, cursor column <= 79. */
 static void show_path(struct editor *e) {
-    unsigned int view = EDITOR_MESSAGE_MAX - label_length - 1U, shown = path_length;
+    char view[EDITOR_MESSAGE_MAX + 1U];
+    lineedit_view(&edit, view);
     prompt_line_reset();
     prompt_line_add(label);
-    if (path_length > view) {
-        prompt_line_add("<");
-        prompt_line_add(path + path_length - (view - 1U));
-        shown = view;
-    } else prompt_line_add(path);
-    editor_set_message(e, line, (uint8_t)(label_length + shown + 1U));
+    prompt_line_add(view);
+    editor_set_message(e, line, (uint8_t)(label_length + lineedit_cursor_cell(&edit) + 1U));
 }
 
-/* Repeat render + one input batch until a decision is reached. */
+/* Repeat render + one input batch until a decision is reached. Path prompts
+ * draw one full frame, then only row 25 when the line or cursor changed
+ * (Stage 1: no full-screen redraw per edit batch). */
 static int ask(struct editor *e, int (*handle)(int key), int is_path) {
+    static char shown[EDITOR_MESSAGE_MAX + 1U];
+    uint8_t shown_cursor = 0;
+    int first = 1;
     for (;;) {
         int decision;
-        if (is_path) show_path(e);
-        if (editor_render(e) < 0) return -1;
+        if (is_path) {
+            unsigned int i;
+            show_path(e);
+            if (first) {
+                if (editor_render(e) < 0) return -1;
+            } else {
+                for (i = 0; line[i] && line[i] == shown[i]; ++i) {}
+                if ((line[i] != shown[i] || e->message_cursor != shown_cursor) &&
+                    editor_render_row25(e) < 0) return -1;
+            }
+            for (i = 0; line[i]; ++i) shown[i] = line[i];
+            shown[i] = '\0';
+            shown_cursor = e->message_cursor;
+            first = 0;
+        } else if (editor_render(e) < 0) return -1;
         decision = collect(handle);
         if (decision != PR_NONE) return decision;
     }
 }
 
 int prompt_path(struct editor *e, const char *text, const char *prefill) {
-    unsigned int i;
     label = text;
     for (label_length = 0; text[label_length]; ++label_length) {}
-    for (i = 0; prefill && prefill[i] && i < FIO_PATH_MAX; ++i) path[i] = prefill[i];
-    path[i] = '\0';
-    path_length = i;
+    lineedit_init(&edit, path, FIO_PATH_MAX, EDITOR_MESSAGE_MAX - label_length, prefill);
     return ask(e, path_key, 1);
 }
 

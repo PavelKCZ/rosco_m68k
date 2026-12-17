@@ -650,3 +650,20 @@ int editor_render_status_row(const struct editor *e, const char *text) {
     if (frame_length > EDITOR_STATUS_ROW_BOUND) return -1;
     return terminal_write(frame, frame_length);
 }
+
+/* Stage 1: row 25 exactly as editor_render draws it, cursor included:
+ * ?25l CUP(25,1) EL <row 25> CUP ?25h; <= 111 bytes. */
+int editor_render_row25(const struct editor *e) {
+    if (!state_valid(e)) return -1;
+    frame_length = 0;
+    if (literal("\033[?25l") < 0 || cup(25, 1) < 0 || literal("\033[2K") < 0) return -1;
+    if (e->message) {
+        if (message_text(e->message) < 0) return -1;
+    } else if (file_line(e) < 0) return -1;
+    if (e->message_cursor) {
+        if (cup(25, e->message_cursor) < 0) return -1;
+    } else if (cup((unsigned int)(e->cy - e->rowoff) + 1U, (unsigned int)(e->cx - e->coloff) + 1U) < 0)
+        return -1;
+    if (literal("\033[?25h") < 0 || frame_length > EDITOR_ROW25_BOUND) return -1;
+    return terminal_write(frame, frame_length);
+}

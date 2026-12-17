@@ -5,8 +5,8 @@ HOST_CC ?= cc
 # -Wno-unused-function, as in software.mk for the target.
 CPPFLAGS = -I.. -I../../libs/src/termios/include -I../../libs/src/sdfat/include
 CFLAGS = -std=c11 -O1 -g -Wall -Wextra -Werror -pedantic -Wno-unused-function
-SOURCES = test.c ansi.c ../editor.c ../terminal.c ../main.c ../open.c ../fileio.c ../docid.c ../prompt.c ../save.c ../fsave.c sdfat_stub.c
-HEADERS = ansi.h ../editor.h ../terminal.h ../open.h ../fileio.h ../docid.h ../prompt.h ../save.h ../fsave.h ../../libs/src/termios/include/termios.h
+SOURCES = test.c ansi.c ../editor.c ../terminal.c ../main.c ../open.c ../fileio.c ../docid.c ../prompt.c ../lineedit.c ../save.c ../fsave.c sdfat_stub.c
+HEADERS = ansi.h ../editor.h ../terminal.h ../open.h ../fileio.h ../docid.h ../prompt.h ../lineedit.h ../save.h ../fsave.h ../../libs/src/termios/include/termios.h
 
 .PHONY: test sanitize
 test: build/test
@@ -63,8 +63,8 @@ build/test-fileio-sanitize: $(FILEIO_SOURCES) $(FILEIO_HEADERS) Makefile
 
 # O2: read-only Open integration (real kmain, terminal, editor, open, fileio)
 # against scripted termios and SD/FAT mocks.
-OPEN_SOURCES = test_open.c ansi.c ../main.c ../terminal.c ../editor.c ../open.c ../fileio.c ../docid.c ../prompt.c ../save.c ../fsave.c
-OPEN_HEADERS = ansi.h ../editor.h ../terminal.h ../open.h ../fileio.h ../docid.h ../prompt.h ../save.h ../fsave.h ../prompt.h ../save.h ../fsave.h ../../libs/src/sdfat/include/sdfat.h
+OPEN_SOURCES = test_open.c ansi.c ../main.c ../terminal.c ../editor.c ../open.c ../fileio.c ../docid.c ../prompt.c ../lineedit.c ../save.c ../fsave.c
+OPEN_HEADERS = ansi.h ../editor.h ../terminal.h ../open.h ../fileio.h ../docid.h ../prompt.h ../lineedit.h ../save.h ../fsave.h ../prompt.h ../save.h ../fsave.h ../../libs/src/sdfat/include/sdfat.h
 
 .PHONY: test-open sanitize-open
 test-open: build/test-open
@@ -186,10 +186,10 @@ build/test-fsave-unit-sanitize: $(UNIT_SOURCES) $(FSAVE_HEADERS) Makefile
 
 # FIO-SAVE I3/I4: integrated Save As / Open / Quit / overflow scenarios with
 # the real kmain, a scripted terminal and the REAL fat_io_lib over images.
-SAVE_APP = ../main.c ../terminal.c ../editor.c ../prompt.c ../open.c ../save.c ../fsave.c ../fileio.c ../docid.c
+SAVE_APP = ../main.c ../terminal.c ../editor.c ../prompt.c ../lineedit.c ../open.c ../save.c ../fsave.c ../fileio.c ../docid.c
 SAVE_SOURCES = test_save.c ansi.c hostsd.c $(SAVE_APP)
 SAVE_WRAPS = -Wl,--wrap=fl_shutdown,--wrap=fl_last_error,--wrap=fl_fwrite,--wrap=fl_last_rollback_error
-SAVE_HEADERS = ansi.h hostsd.h ../editor.h ../terminal.h ../prompt.h ../open.h ../save.h ../fsave.h ../fileio.h ../docid.h
+SAVE_HEADERS = ansi.h hostsd.h ../editor.h ../terminal.h ../prompt.h ../lineedit.h ../open.h ../save.h ../fsave.h ../fileio.h ../docid.h
 
 .PHONY: test-save sanitize-save test-save-i3
 test-save: build/test-save build/fixtures/fixtures.json
@@ -228,3 +228,22 @@ build/test-fsave-r1: test_fsave_r1.c $(R1_APP) $(FSAVE_HEADERS) $(HOSTLIB_OBJS) 
 
 build/test-fsave-r1-sanitize: test_fsave_r1.c $(R1_APP) $(FSAVE_HEADERS) $(HOSTLIB_SAN_OBJS) Makefile
 	$(HOST_CC) $(FILEIO_CPPFLAGS) $(FILEIO_CFLAGS) $(SAN) -DKILO_FSAVE_TEST_HOOKS test_fsave_r1.c $(R1_APP) $(HOSTLIB_SAN_OBJS) $(R1_WRAPS) -o $@
+
+# Stage 1 UI-LINEEDIT: the single-line input editor (no I/O).
+LINEEDIT_SOURCES = test_lineedit.c ../lineedit.c
+LINEEDIT_HEADERS = ../lineedit.h ../terminal.h
+
+.PHONY: test-lineedit sanitize-lineedit
+test-lineedit: build/test-lineedit
+	./build/test-lineedit
+
+sanitize-lineedit: build/test-lineedit-sanitize
+	./build/test-lineedit-sanitize
+
+build/test-lineedit: $(LINEEDIT_SOURCES) $(LINEEDIT_HEADERS) Makefile
+	mkdir -p build
+	$(HOST_CC) -I.. $(CFLAGS) $(LINEEDIT_SOURCES) -o $@
+
+build/test-lineedit-sanitize: $(LINEEDIT_SOURCES) $(LINEEDIT_HEADERS) Makefile
+	mkdir -p build
+	$(HOST_CC) -I.. $(CFLAGS) -fno-omit-frame-pointer -fsanitize=address,undefined -fno-sanitize-recover=all $(LINEEDIT_SOURCES) -o $@

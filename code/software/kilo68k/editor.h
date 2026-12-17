@@ -102,6 +102,12 @@ int editor_render(const struct editor *e);
  * full frame must not be sent. 0 success, -1 invalid state or write error. */
 #define EDITOR_STATUS_ROW_BOUND 99U
 int editor_render_status_row(const struct editor *e, const char *text);
+/* Stage 1: redraw only row 25 (the message or file line) and the cursor as
+ * editor_render would place it; used by prompts while the rest of the
+ * screen is unchanged. At most EDITOR_ROW25_BOUND bytes. 0 success, -1
+ * invalid state or write error. */
+#define EDITOR_ROW25_BOUND 111U
+int editor_render_row25(const struct editor *e);
 /* FIO-SAVE I1: the logical document as two read-only spans: text[0,
  * gap_start) and text[gap_end, capacity). Valid until the next edit. */
 void editor_spans(const struct editor *e, const char *data[2], uint32_t length[2]);
