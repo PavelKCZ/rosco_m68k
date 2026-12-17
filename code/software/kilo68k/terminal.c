@@ -275,6 +275,10 @@ static int decode(void) {
         case 'F': return KEY_END;
         }
     }
+    /* Stage 2: F1 is SS3 P (VT100, Tera Term) or CSI 11~ (PuTTY, xterm R6). */
+    if (state == SS3 && used == 1 && sequence[0] == 'P') return KEY_HELP;
+    if (state == CSI && used == 3 && sequence[0] == '1' && sequence[1] == '1' &&
+        sequence[2] == '~') return KEY_HELP;
     if (state == CSI && used == 2 && sequence[1] == '~') {
         switch (sequence[0]) {
         case '1': case '7': return KEY_HOME;
@@ -315,6 +319,7 @@ static enum terminal_input_result parse_byte(unsigned char c, int *key) {
         else if (c == 21) *key = KEY_CLEAR;  /* O2: Ctrl-U */
         else if (c == 19) *key = KEY_SAVE;   /* FIO-SAVE I3: Ctrl-S */
         else if (c == 23) *key = KEY_SAVE_AS; /* FIO-SAVE I3: Ctrl-W */
+        else if (c == 7) *key = KEY_HELP;     /* Stage 2: Ctrl-G */
         else if (c >= 32 && c <= 126) *key = c;
     } else if (state == ESCAPE) {
         if (c == '[') state = CSI;

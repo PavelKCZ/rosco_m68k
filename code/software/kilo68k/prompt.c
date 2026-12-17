@@ -113,6 +113,18 @@ static int quit_key(int key) {
 }
 
 /* Stage 1: path editing is delegated to lineedit; only the decisions stay. */
+/* Stage 2 R1: Esc only; a held F1 / Ctrl-G (autorepeat) never dismisses. */
+static int dismiss_key(int key) { return key == PROMPT_ESC ? PR_CANCEL : PR_NONE; }
+
+int prompt_wait_dismiss(void) {
+    for (;;) {
+        int decision = collect(dismiss_key);
+        if (decision < 0) return -1;
+        if (decision == PR_OVERRUN) terminal_overrun_ack();
+        else if (decision != PR_NONE) return 0;
+    }
+}
+
 static int path_key(int key) {
     if (key == KEY_QUIT) return PR_QUIT;
     if (key == PROMPT_ESC) return PR_CANCEL;

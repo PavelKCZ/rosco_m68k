@@ -34,6 +34,9 @@ int prompt_confirm(struct editor *e, const char *question);
  * exits at once. A dirty one asks once after an input boundary (HOLD): only
  * an explicit y/Y exits; n/N/Esc cancel; Ctrl-Q is ignored inside. */
 int prompt_quit_check(struct editor *e);
+/* Stage 2: block until Esc; every other key (F1, Ctrl-G and Ctrl-Q
+ * included) is ignored and an input overrun is acknowledged. 0, or -1 fatal. */
+int prompt_wait_dismiss(void);
 /* 1 after a confirmed discard (for the exit text). */
 int prompt_discard_confirmed(void);
 void prompt_reset(void);

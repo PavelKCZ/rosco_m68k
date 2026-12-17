@@ -4,6 +4,7 @@
 #include "open.h"
 #include "docid.h"
 #include "prompt.h"
+#include "help.h"
 #include "save.h"
 #include "terminal.h"
 
@@ -85,6 +86,13 @@ int kmain(void) {
                     q = quit_check();
                     if (q < 0) goto cleanup;
                     if (q > 0) { failed = 0; goto cleanup; }
+                    dirty = 1;
+                    break;
+                }
+                /* Stage 2: modal help; a barrier like Open. The document,
+                 * cursor, view and row-25 message are kept; full redraw. */
+                if (key == KEY_HELP) {
+                    if (help_command() < 0) goto cleanup;
                     dirty = 1;
                     break;
                 }

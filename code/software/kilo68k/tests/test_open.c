@@ -15,6 +15,7 @@
 #include "terminal.h"
 #include "fileio.h"
 #include "open.h"
+#include "help.h"
 #include "ansi.h"
 
 int kmain(void);
@@ -896,6 +897,115 @@ static void test_lineedit_prompt(void) {
     find25(f, "OPEN FAILED: CANNOT OPEN FILE");
 }
 
+/* ---------------- Stage 2 UI-HELP ---------------- */
+#define CTRL_G 7
+#define CTRL_S 19
+#define CTRL_W 23
+static int is_help(unsigned int f) { return strcmp(row_of(f, 1), help_text[0]) == 0; }
+static unsigned int help_frames(void) {
+    unsigned int f, n = 0;
+    for (f = 0; f < frame_count; ++f) n += (unsigned int)is_help(f);
+    return n;
+}
+static void f1(void) { esc_seq("OP"); }
+
+static void test_help_parser(void) {
+    int k;
+    reset();
+    esc_seq("OP"); esc_seq("[11~"); push(CTRL_G);
+    esc_seq("OQ"); esc_seq("[12~"); esc_seq("[P"); push(CTRL_Q);
+    assert(terminal_open() == 0);
+    assert(terminal_read_key(&k) == 0 && terminal_read_key(&k) == 0);
+    assert(terminal_read_key(&k) == 1 && k == KEY_HELP);          /* ESC O P */
+    assert(terminal_read_key(&k) == 0 && terminal_read_key(&k) == 0 && terminal_read_key(&k) == 0 &&
+           terminal_read_key(&k) == 0);
+    assert(terminal_read_key(&k) == 1 && k == KEY_HELP);          /* ESC [ 1 1 ~ */
+    assert(terminal_read_key(&k) == 1 && k == KEY_HELP);          /* Ctrl-G */
+    for (;;) {                                                    /* F2, CSI 12~, CSI P: nothing */
+        int r = terminal_read_key(&k);
+        if (r == 1) break;
+    }
+    assert(k == KEY_QUIT);
+    assert(terminal_close(0) == 0);
+}
+
+static void test_help_screen(void) {
+    unsigned int r, f, before, after;
+    /* R1: the help text names Esc as the only way back */
+    assert(strstr(help_text[21], "Esc          Return to the editor") != NULL);
+    assert(strstr(help_text[21], "F1    Return") == NULL);
+    /* static text bounds: 25 rows, each <= 79 printable characters */
+    for (r = 0; r < HELP_ROWS; ++r) {
+        unsigned int i;
+        assert(strlen(help_text[r]) <= EDITOR_MESSAGE_MAX);
+        for (i = 0; help_text[r][i]; ++i) assert(help_text[r][i] >= 32 && help_text[r][i] <= 126);
+    }
+    /* Help preserves the document, cursor, view, dirty state and the row-25
+     * message; editing, file and quit keys inside help do nothing. */
+    reset();
+    type("abc"); push(ENTER); type("de"); push(GAP);
+    esc_seq("[A"); esc_seq("[D"); push(GAP);                      /* cursor row 1, cx 1 */
+    push(CTRL_O); push(GAP); type("n"); push(GAP);                /* dirty: Discard? n -> message */
+    f1(); push(GAP);
+    type("xyz"); push(BS); push(ENTER); push(CTRL_U); push(GAP);
+    push(CTRL_O); push(CTRL_W); push(CTRL_S); push(CTRL_Q); push(GAP);
+    esc_seq("[3~"); esc_seq("[A"); esc_seq("[B"); push(GAP);
+    push(ESC); push(GAP);                                         /* dismiss */
+    push(GAP);                                                    /* idle: hold ends */
+    type("Z"); push(GAP); push(CTRL_Q);
+    run();
+    assert(help_frames() == 1 && sd_init_calls == 0 && opens == 0);
+    for (f = 0; !is_help(f); ++f) {}
+    before = f - 1U;
+    after = f + 1U;
+    assert(f + 1U < frame_count && !is_help(after));
+    /* help frame: all 25 rows, cursor after the last row's text */
+    for (r = 0; r < HELP_ROWS; ++r) assert(strcmp(row_of(f, r + 1U), help_text[r]) == 0);
+    assert(frames[f].row == 25 && frames[f].col == strlen(help_text[24]) + 1U);
+    /* the editor frame after help equals the one before it, message included */
+    assert(strcmp(row_of(before, 25), "OPEN CANCELLED") == 0);
+    for (r = 0; r < 25; ++r) assert(memcmp(frames[before].rows[r], frames[after].rows[r], 80) == 0);
+    assert(frames[after].row == 1 && frames[after].col == 2 && frames[before].col == 2);
+    /* editing continues at the same cursor; the message clears as usual */
+    assert(strcmp(row_of(last(), 1), "aZbc") == 0 && strcmp(row_of(last(), 2), "de") == 0);
+    assert(strcmp(row_of(last(), 25), warning_dirty) == 0);
+
+    /* R1: a held F1 / Ctrl-G (repeats separated by idle gaps longer than the
+     * hold) never dismisses help; only Esc does. Repeated help sessions. */
+    reset();
+    f1(); push(GAP);
+    for (r = 0; r < 5; ++r) { f1(); push(GAP); }                  /* F1 autorepeat */
+    for (r = 0; r < 5; ++r) { push(CTRL_G); push(GAP); }          /* Ctrl-G autorepeat */
+    esc_seq("[11~"); push(GAP);
+    push(ESC); push(GAP); push(GAP);
+    push(CTRL_G); push(GAP);
+    for (r = 0; r < 3; ++r) { push(CTRL_G); push(GAP); f1(); push(GAP); }
+    push(ESC); push(GAP); push(GAP);
+    push(CTRL_Q);
+    run();
+    assert(help_frames() == 2 && strcmp(row_of(last(), 25), warning) == 0);
+    assert(strcmp(row_of(last(), 1), "") == 0);
+    for (f = 0; f < frame_count && !is_help(f); ++f) {}
+    assert(is_help(f) && !is_help(f + 1U));                       /* no redraw while held */
+    assert(frame_count == 6U);   /* start, help, editor, help, editor, exit cursor restore */
+
+    /* Transitions: F1 autorepeat and keys typed right after F1 are dropped by
+     * the hold; keys right after the dismissing Esc are dropped until idle. */
+    reset();
+    f1(); f1(); f1(); type("qq"); push(GAP);                      /* one help, nothing typed */
+    push(ESC); push(GAP); type("qq"); f1(); push(GAP);            /* dropped after dismissal */
+    type("ok"); push(GAP); push(CTRL_Q);
+    run();
+    assert(help_frames() == 1);
+    assert(strcmp(row_of(last(), 1), "ok") == 0);
+    /* Help with a lone Esc inside an arrow sequence: ESC [ A is not a dismissal. */
+    reset();
+    f1(); push(GAP); esc_seq("[A"); push(GAP); type("x"); push(GAP); push(ESC); push(GAP); push(GAP);
+    type("y"); push(GAP); push(CTRL_Q);
+    run();
+    assert(help_frames() == 1 && strcmp(row_of(last(), 1), "y") == 0);
+}
+
 static void test_frame_bound(void) {
     static char doc[EDITOR_CAPACITY];
     static char line_buf[2048];
@@ -944,6 +1054,8 @@ int main(void) {
     test_boundary_and_overload();
     test_long_paths();
     test_lineedit_prompt();
+    test_help_parser();
+    test_help_screen();
     test_frame_bound();
     printf("open integration tests passed: %u runs\n", cases);
     return 0;

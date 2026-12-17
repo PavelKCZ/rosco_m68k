@@ -9,7 +9,9 @@ enum terminal_key {
     /* O2: Ctrl-O (0x0F) and Ctrl-U (0x15) in the input state. */
     KEY_OPEN, KEY_CLEAR,
     /* FIO-SAVE I3: Ctrl-S (0x13) and Ctrl-W (0x17) in the input state. */
-    KEY_SAVE, KEY_SAVE_AS
+    KEY_SAVE, KEY_SAVE_AS,
+    /* Stage 2 UI-HELP: F1 (SS3 P or CSI 11~) and Ctrl-G (0x07). */
+    KEY_HELP
 };
 
 enum terminal_input_result {
