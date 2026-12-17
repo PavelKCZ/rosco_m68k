@@ -543,6 +543,27 @@ static int counters_clean(void) {
 /* Independent verification (S1-R2-R1 A6/A7): handle closed exactly once,
  * a successful attach shut down exactly once, first failure preserved,
  * cleanup errors recorded separately and fatal to success. */
+void fsave_disk_identity(const struct fsave_report *r, struct doc_disk *d) {
+    unsigned int i;
+    d->valid = (uint8_t)(r && r->status == FSAVE_OK && r->v_mode == VM_FULL && r->v_fail == V_NONE &&
+                         r->verified == r->expected && r->published_known &&
+                         r->published_len == r->expected);
+    d->attr = d->valid ? r->v_attr : 0;
+    d->legacy = 0;
+    for (i = 0; i < 11U; ++i) d->sfn[i] = d->valid ? r->sfn[i] : 0;
+    d->size = d->valid ? r->expected : 0;
+    d->crc32 = d->valid ? r->crc32 : 0;
+    d->start_cluster = d->valid ? r->v_start_cluster : 0;
+}
+
+/* Stage 3D: an optional second entry checked in the same read-only session
+ * (kind NONE = must be absent; FILE = start cluster and size as given). */
+static struct {
+    const char *path;
+    int kind;
+    uint32_t start, size;
+} verify_other;
+
 static int verify(enum fsave_vmode mode, const struct editor *e, const char *path,
                   enum doc_eol eol_used, uint32_t len, fsave_progress_fn progress, void *pctx) {
     struct fl_lookup_result lk;
@@ -594,11 +615,27 @@ static int verify(enum fsave_vmode mode, const struct editor *e, const char *pat
                     FILE_ATTR_VOLUME_ID | FILE_ATTR_DIRECTORY)) != 0) { vf = V_ID; goto cleanup; }
     rep->published_len = lk.size;
     rep->published_known = 1;
+    rep->v_start_cluster = lk.start_cluster;
+    rep->v_attr = lk.attr;
     if (lk.size != len) { vf = V_SIZE; goto cleanup; }
     if ((len == 0) != (lk.start_cluster == 0) ||
         (len != 0 && (lk.start_cluster < 2 || lk.start_cluster > geo_v.max_cluster))) {
         vf = V_ID;
         goto cleanup;
+    }
+    if (verify_other.path) {
+        struct fl_lookup_result ok2;
+        if (fl_lookup(verify_other.path, FL_LOOKUP_STRICT, &ok2) != 0) {
+            rep->v_err = fl_last_error();
+            vf = V_LOOKUP;
+            goto cleanup;
+        }
+        if (verify_other.kind == FL_LOOKUP_NONE ? ok2.kind != FL_LOOKUP_NONE :
+            (ok2.kind != FL_LOOKUP_FILE || ok2.start_cluster != verify_other.start ||
+             ok2.size != verify_other.size)) {
+            vf = V_OTHER;
+            goto cleanup;
+        }
     }
     f = fl_fopen(path, "r");
     if (!f) { rep->v_err = fl_last_error(); vf = V_OPEN; goto cleanup; }
@@ -920,4 +957,334 @@ enum fsave_status fsave_save_as(const struct editor *e, const char *path, enum d
         return finish(FSAVE_FAILED_UNCERTAIN);
     }
     return classify();
+}
+
+/* ======================= Stage 3D: verified replacement (E2) ======================= */
+
+static struct fsave_raw raw_pre;
+static struct fl_geometry geo_pre;
+static char tmp_path[FIO_PATH_MAX + 1U];
+
+static int upper_equal(const char *a, const char *b) {
+    while (*a && *b) {
+        char x = *a++, y = *b++;
+        if (x >= 'a' && x <= 'z') x = (char)(x - 32);
+        if (y >= 'a' && y <= 'z') y = (char)(y - 32);
+        if (x != y) return 0;
+    }
+    return *a == *b;
+}
+
+/* "<directory of path>/KILOSAVE.TMP"; 0 when it does not fit. */
+static int build_tmp_path(const char *path) {
+    static const char name[] = FSAVE_TMP_NAME;
+    uint32_t n = (uint32_t)strlen(path), slash = n, i;
+    while (slash > 0 && path[slash - 1U] != '/') --slash;
+    if (slash == 0 || slash + (uint32_t)(sizeof(name) - 1U) > FIO_PATH_MAX) return 0;
+    memcpy(tmp_path, path, slash);
+    for (i = 0; name[i]; ++i) tmp_path[slash + i] = name[i];
+    tmp_path[slash + i] = '\0';
+    return 1;
+}
+
+/* The directory entry of path as a metadata-only identity (no CRC). */
+static int lookup_identity(const char *path, struct doc_disk *now, uint8_t *kind) {
+    struct fl_lookup_result lk;
+    if (fl_lookup(path, FL_LOOKUP_STRICT, &lk) != 0) {
+        rep->primary = fl_last_error();
+        return -1;
+    }
+    memset(now, 0, sizeof(*now));
+    *kind = (uint8_t)lk.kind;
+    if (lk.kind != FL_LOOKUP_FILE) return 0;
+    now->valid = 1;
+    now->attr = lk.attr;
+    now->legacy = (uint8_t)(lk.legacy_match || lk.legacy_parent);
+    memcpy(now->sfn, lk.sfn, 11);
+    now->size = lk.size;
+    now->start_cluster = lk.start_cluster;
+    return 0;
+}
+
+/* Raw CRC of exactly 'size' bytes of path, then EOF (read-only attach only;
+ * reuses the 512-byte verification buffer, no document-sized buffer). */
+static int raw_crc(const char *path, uint32_t size, uint32_t *crc) {
+    void *f = fl_fopen(path, "r");
+    uint32_t pos = 0;
+    int ok = 1, n, err;
+    *crc = 0;
+    if (!f) { rep->primary = fl_last_error(); return -1; }
+    while (pos < size) {
+        uint32_t want = size - pos < SECTOR ? size - pos : SECTOR;
+        n = fl_fread(vbuf, 1, (int)want, f);
+        err = fl_last_error();
+        if (n != (int)want || err != FL_OK) { rep->primary = err; ok = 0; break; }
+        *crc = fio_crc32(*crc, vbuf, want);
+        pos += want;
+        service();
+    }
+    if (ok) {
+        n = fl_fread(vbuf, 1, 1, f);
+        err = fl_last_error();
+        if (!(n == -1 && err == FL_OK)) ok = 0;      /* longer than its size */
+    }
+    if (fl_fclose(f) != 0) ok = 0;
+    return ok ? 0 : -1;
+}
+
+static enum fsave_rstatus rfinish(struct fsave_replace_report *rr, enum fsave_rstatus s) {
+    rr->status = s;
+    if (s == FREP_OK_CLEANUP || s == FREP_INCOMPLETE || s == FREP_UNCERTAIN_W1 ||
+        s == FREP_UNCERTAIN_W2 || s == FREP_VERIFY_FAILED || s == FREP_FINAL_UNCERTAIN)
+        writes_blocked = 1;
+    if (rr->pre.service_failed || rr->tmp.service_failed || rr->x.service_failed ||
+        rr->c.service_failed || rr->v.service_failed || rr->v2.service_failed)
+        rr->service_failed = 1;
+    gate_open = 0;
+    phase = PH_IDLE;
+    verify_other.path = NULL;
+    return s;
+}
+
+static enum fsave_rstatus refuse(struct fsave_replace_report *rr, enum fsave_reason why) {
+    rr->reason = why;
+    return rfinish(rr, FREP_REFUSED);
+}
+
+/* Fresh probe (same medium as the preflight) and a writable attach with the
+ * geometry revalidated and the fence rebuilt; the gate stays closed. */
+static int rw_session(struct fsave_replace_report *rr, uint32_t previous_generation) {
+    uint8_t field = FSAVE_FIELD_NONE;
+    unsigned int g;
+    phase = PH_RW_ATTACH;
+    if (sd_probe(&raw_rw, FS_RW_PROBE) != 0) { rr->reason = FR_CHANGED; return -1; }
+    if (!bytes_equal(&raw_rw, &raw_pre, sizeof(raw_rw))) { rr->reason = FR_CHANGED; return -1; }
+    service();
+    if (fl_attach_media(fio_media_read, fsave_media_write) != FAT_INIT_OK) {
+        rep->primary = fl_last_error();
+        rr->reason = FR_MOUNT;
+        return -1;
+    }
+    phase = PH_RW_CHECK;
+    if (fl_get_geometry(&geo_rw) != 0) g = 6U;
+    else g = fsave_check_snapshot(&raw_rw, &geo_rw, 1, previous_generation, &field);
+    if (g == FSAVE_G_OK && !fsave_geometry_equal(&geo_rw, &geo_pre)) g = 18;
+    if (g == FSAVE_G_OK) g = fsave_build_fence(&raw_rw, &geo_rw, &fence);
+    if (g != FSAVE_G_OK) {
+        rep->geom_code = (uint8_t)g;
+        rr->reason = g == 18 ? FR_CHANGED : FR_GEOM;
+        lock_end_of_rw();
+        fl_shutdown();
+        return -1;
+    }
+    return 0;
+}
+
+/* End of a writable session: gate closed before the shutdown. */
+static void rw_end(void) {
+    lock_end_of_rw();
+    fl_shutdown();
+    rep->shut_err = fl_last_error();
+    if (rep->shut_err != FL_OK) { rep->cleanup_failed = 1; lock_cause(GC_LIB, 0); }
+}
+
+enum fsave_rstatus fsave_replace(const struct editor *e, const char *path, enum doc_eol eol_used,
+                                 const struct doc_disk *base,
+                                 fio_service_fn service_fn, void *service_context,
+                                 fsave_progress_fn progress, void *pctx,
+                                 struct fsave_replace_report *rr) {
+    struct doc_disk now, tmpid;
+    uint8_t kind = 0, field = FSAVE_FIELD_NONE;
+    uint32_t expected, cluster_bytes, need, last_generation;
+    unsigned int g;
+    const char *name;
+    enum fsave_status ts;
+    int outcome, r;
+
+    memset(rr, 0, sizeof(*rr));
+    rr->x_outcome = -1;
+    rr->rm_err = FL_OK;
+    rep = &rr->pre;
+    svc = service_fn;
+    svc_ctx = service_context;
+    verify_other.path = NULL;
+    gate_open = 0;
+    if (!writes_blocked) gate_cause = GC_NONE;
+    phase = PH_IDLE;
+    expected = docser_length(e, eol_used);
+
+    /* R0: deterministic checks, no card access */
+    if (writes_blocked) return refuse(rr, FR_BLOCKED);
+    if (eol_used != DOC_EOL_LF && eol_used != DOC_EOL_CRLF && eol_used != DOC_EOL_CR)
+        return refuse(rr, FR_INTERNAL);
+    if (fsave_check_path(path) != FR_NONE) return refuse(rr, fsave_check_path(path));
+    if (!base || !base->valid) return refuse(rr, FR_NOBASE);
+    if (base->legacy) return refuse(rr, FR_LEGACY);
+    for (name = path + strlen(path); name > path && name[-1] != '/'; --name) {}
+    if (upper_equal(name, FSAVE_TMP_NAME) || bytes_equal(base->sfn, "KILOSAVETMP", 11))
+        return refuse(rr, FR_TMPNAME);
+    if (!build_tmp_path(path)) return refuse(rr, FR_TMPPATH);
+
+    /* R1: read-only preflight */
+    if (fio_mounted()) {
+        fl_shutdown();
+        rep->pre_shut_err = fl_last_error();
+        fio_unmount();
+        if (rep->pre_shut_err != FL_OK) { writes_blocked = 1; return refuse(rr, FR_CLEANUP); }
+    }
+    phase = PH_RO;
+    if (sd_probe(&raw_ro, FS_RO_PROBE) != 0) return refuse(rr, rep->reason);
+    service();
+    if (fl_attach_media(fio_media_read, NULL) != FAT_INIT_OK) {
+        rep->primary = fl_last_error();
+        return refuse(rr, FR_MOUNT);
+    }
+    if (fl_get_geometry(&geo_ro) != 0) g = 6U;
+    else g = fsave_check_snapshot(&raw_ro, &geo_ro, 0, 0, &field);
+    if (g != FSAVE_G_OK) { rep->geom_code = (uint8_t)g; rr->reason = FR_GEOM; }
+    else if (lookup_identity(path, &now, &kind) != 0) rr->reason = lookup_reason(rep->primary);
+    else if (kind == FL_LOOKUP_NONE) rr->reason = FR_MISSING;
+    else if (kind != FL_LOOKUP_FILE) rr->reason = FR_ATTR;
+    else if (now.attr & (FILE_ATTR_READ_ONLY | FILE_ATTR_HIDDEN | FILE_ATTR_SYSTEM)) rr->reason = FR_ATTR;
+    else if (docid_disk_compare(base, &now, 0) != DOC_DISK_MATCH) rr->reason = FR_FILECHANGED;
+    else if (lookup_identity(tmp_path, &tmpid, &kind) != 0) rr->reason = lookup_reason(rep->primary);
+    else if (kind != FL_LOOKUP_NONE) rr->reason = FR_TMPEXISTS;
+    else {
+        cluster_bytes = (uint32_t)geo_ro.sectors_per_cluster * SECTOR;
+        need = (expected + cluster_bytes - 1U) / cluster_bytes + 1U;   /* + directory growth */
+        r = fl_free_clusters_at_least(need);
+        if (r < 0) { rep->primary = fl_last_error(); rr->reason = FR_PROBE; }
+        else if (r == 0) rr->reason = FR_NOSPACE;
+        else if (raw_crc(path, base->size, &rr->orig_crc) != 0) rr->reason = FR_PROBE;
+        else if (rr->orig_crc != base->crc32) rr->reason = FR_FILECHANGED;
+    }
+    fl_shutdown();
+    rep->ro_shut_err = fl_last_error();
+    if (rep->ro_shut_err != FL_OK && rr->reason == FR_NONE) { writes_blocked = 1; rr->reason = FR_CLEANUP; }
+    if (rep->service_failed && rr->reason == FR_NONE) rr->reason = FR_SERVICE;
+    if (rr->reason != FR_NONE) return rfinish(rr, FREP_REFUSED);
+    raw_pre = raw_ro;
+    geo_pre = geo_ro;
+
+    /* R2: KILOSAVE.TMP through the unchanged Save As pipeline (new file only) */
+    ts = fsave_save_as(e, tmp_path, eol_used, service_fn, service_context, progress, pctx, &rr->tmp);
+    rep = &rr->x;
+    if (ts != FSAVE_OK) { rr->reason = rr->tmp.reason; return rfinish(rr, FREP_TMP_FAILED); }
+    if (rr->tmp.service_failed) { rr->reason = FR_SERVICE; return rfinish(rr, FREP_NOT_EXCHANGED); }
+    if (!bytes_equal(&raw_rw, &raw_pre, sizeof(raw_rw))) {
+        rr->reason = FR_CHANGED;
+        return rfinish(rr, FREP_NOT_EXCHANGED);
+    }
+    last_generation = geo_v.generation;
+
+    /* R3: fresh writable session, revalidation, exchange */
+    if (rw_session(rr, last_generation) != 0) return rfinish(rr, FREP_NOT_EXCHANGED);
+    if (lookup_identity(path, &now, &kind) != 0 || docid_disk_compare(base, &now, 0) != DOC_DISK_MATCH)
+        rr->reason = FR_FILECHANGED;
+    else if (lookup_identity(tmp_path, &tmpid, &kind) != 0 || !tmpid.valid || tmpid.size != expected ||
+             tmpid.start_cluster != rr->tmp.v_start_cluster || !bytes_equal(tmpid.sfn, rr->tmp.sfn, 11))
+        rr->reason = FR_CHANGED;
+    else if (writes_blocked || gate_cause != GC_NONE)
+        rr->reason = FR_INTERNAL;
+    service();
+    if (rep->service_failed && rr->reason == FR_NONE) rr->reason = FR_SERVICE;
+    if (rr->reason != FR_NONE) { rw_end(); return rfinish(rr, FREP_NOT_EXCHANGED); }
+    gate_open = 1;
+    phase = PH_RW_WRITE;
+    fl_exchange(path, tmp_path, &outcome);
+    rr->x_err = fl_last_error();
+    gate_open = 0;
+    /* the write callback's own evidence may make an UNCERTAIN result more
+     * specific (Stage 3B contract): no sector handed to the firmware for W1,
+     * or exactly one (W1, confirmed) for W2 */
+    if (outcome == FL_XCHG_UNCERTAIN_W1 && rep->w.attempted == 0) outcome = FL_XCHG_UNCHANGED;
+    if (outcome == FL_XCHG_UNCERTAIN_W2 && rep->w.attempted == 1 && rep->w.l3_ok == 1)
+        outcome = FL_XCHG_INCOMPLETE;
+    rr->x_outcome = outcome;
+    rw_end();
+    switch (outcome) {
+    case FL_XCHG_EXCHANGED:
+        break;
+    case FL_XCHG_REJECTED:
+        rr->reason = FR_LIB;
+        return rfinish(rr, FREP_NOT_EXCHANGED);
+    case FL_XCHG_UNCHANGED:
+        writes_blocked = 1;                       /* a failed medium access: stop writing */
+        rr->reason = FR_LIB;
+        return rfinish(rr, FREP_NOT_EXCHANGED);
+    case FL_XCHG_INCOMPLETE:
+        return rfinish(rr, FREP_INCOMPLETE);
+    case FL_XCHG_UNCERTAIN_W1:
+        return rfinish(rr, FREP_UNCERTAIN_W1);
+    default:
+        return rfinish(rr, FREP_UNCERTAIN_W2);
+    }
+    if (gate_cause != GC_NONE || !counters_clean() || rep->w.attempted != 2)
+        return rfinish(rr, FREP_VERIFY_FAILED);
+
+    /* R4: full verification of the replaced file; KILOSAVE.TMP must hold the
+     * original's chain and size */
+    rep = &rr->v;
+    rep->expected = expected;
+    memcpy(rep->sfn, base->sfn, 11);
+    verify_other.path = tmp_path;
+    verify_other.kind = FL_LOOKUP_FILE;
+    verify_other.start = base->start_cluster;
+    verify_other.size = base->size;
+    r = verify(VM_FULL, e, path, eol_used, expected, progress, pctx);
+    verify_other.path = NULL;
+    if (r != 0 || rep->v_start_cluster != rr->tmp.v_start_cluster ||
+        ((rep->v_attr ^ base->attr) & DOC_DISK_ATTR_MASK) != 0)
+        return rfinish(rr, FREP_VERIFY_FAILED);
+    last_generation = geo_v.generation;
+
+    /* R5: remove KILOSAVE.TMP (the old text) after the ownership checks */
+    rep = &rr->c;
+    if (rw_session(rr, last_generation) != 0) {
+        rr->rm_err = FL_ERR_MOUNT;
+    } else {
+        if (lookup_identity(tmp_path, &tmpid, &kind) != 0 || !tmpid.valid ||
+            tmpid.start_cluster != base->start_cluster || tmpid.size != base->size ||
+            lookup_identity(path, &now, &kind) != 0 || !now.valid ||
+            now.start_cluster != rr->tmp.v_start_cluster || now.size != expected) {
+            rr->rm_err = FL_ERR_NOT_FOUND;
+        } else if (fl_exchange_check(path, tmp_path) != 0) {
+            rr->rm_err = fl_last_error();           /* chains not valid and disjoint */
+        } else if (writes_blocked || gate_cause != GC_NONE) {
+            rr->rm_err = FL_ERR_ACCESS;
+        } else {
+            gate_open = 1;
+            phase = PH_RW_CLEANUP;
+            if (fl_remove(tmp_path) == 0) rr->removed = 1;
+            else rr->rm_err = fl_last_error();
+            gate_open = 0;
+        }
+        rw_end();
+        if (gate_cause != GC_NONE) { rr->removed = 0; if (rr->rm_err == FL_OK) rr->rm_err = FL_ERR_WRITE; }
+    }
+    if (!rr->removed) writes_blocked = 1;
+    last_generation = geo_rw.generation;
+
+    /* R6: verify the final file again (and that KILOSAVE.TMP is gone) */
+    rep = &rr->v2;
+    rep->expected = expected;
+    memcpy(rep->sfn, base->sfn, 11);
+    if (rr->removed) {
+        verify_other.path = tmp_path;
+        verify_other.kind = FL_LOOKUP_NONE;
+    }
+    /* the verification compares the medium with the last writable probe */
+    r = verify(VM_FULL, e, path, eol_used, expected, progress, pctx);
+    verify_other.path = NULL;
+    if (r != 0 || rep->v_start_cluster != rr->tmp.v_start_cluster)
+        return rfinish(rr, FREP_FINAL_UNCERTAIN);
+    rr->final.valid = 1;
+    rr->final.attr = rep->v_attr;
+    rr->final.legacy = 0;
+    memcpy(rr->final.sfn, base->sfn, 11);
+    rr->final.size = expected;
+    rr->final.crc32 = rep->crc32;
+    rr->final.start_cluster = rep->v_start_cluster;
+    (void)last_generation;
+    return rfinish(rr, rr->removed ? FREP_OK : FREP_OK_CLEANUP);
 }

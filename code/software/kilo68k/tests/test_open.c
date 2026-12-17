@@ -212,6 +212,11 @@ void *fl_fcreate(const char *path) { (void)path; abort(); }
 int fl_fwrite(const void *d, int s, int c, void *f) { (void)d; (void)s; (void)c; (void)f; abort(); }
 void fl_shutdown(void) { abort(); }
 int fl_get_geometry(struct fl_geometry *out) { (void)out; abort(); }
+/* Stage 3D: replacement entry points (not used by these tests) */
+int fl_exchange(const char *a, const char *b, int *o) { (void)a; (void)b; (void)o; abort(); }
+int fl_exchange_check(const char *a, const char *b) { (void)a; (void)b; abort(); }
+int fl_free_clusters_at_least(uint32 need) { (void)need; abort(); }
+int fl_remove(const char *p) { (void)p; abort(); }
 int fl_last_rollback_error(void) { abort(); }
 int fl_fclose(void *f) { assert(f == &handle && open_handles == 1); --open_handles; ++closes; return 0; }
 int fl_fseek(void *f, long offset, int origin) {

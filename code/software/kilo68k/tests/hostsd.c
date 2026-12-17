@@ -83,5 +83,6 @@ bool SD_write_block(SDCard *sd, uint32_t block, void *buf) {
         hsd.corrupt_next_read_lba_valid = 1;
     }
     if (hsd.l3_readfail_at && hsd.writes == hsd.l3_readfail_at) hsd.fail_read_lba = block;
+    if (hsd.arm_rf_at && hsd.writes == hsd.arm_rf_at) hsd.fail_read_lba = hsd.arm_rf_lba;
     return true;
 }

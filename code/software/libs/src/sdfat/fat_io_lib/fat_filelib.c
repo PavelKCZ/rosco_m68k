@@ -2548,6 +2548,427 @@ int fl_lookup(const char *path, int policy, struct fl_lookup_result *out)
     return 0;
 }
 //-----------------------------------------------------------------------------
+// FAT-EXCHANGE (Kilo68k Stage 3B): fl_exchange
+//-----------------------------------------------------------------------------
+// One resolved operand: its directory entry (copy), the location of its short
+// entry (directory sector index and slot) and the last cluster of its chain.
+struct _xchg_entry
+{
+    struct fat_dir_entry e;
+    uint32 start;
+    uint32 size;
+    uint32 sector;          // index of the directory sector (fatfs_dir_sector)
+    int item;               // slot within that sector
+    uint32 last;            // last cluster of the chain (0 = empty file)
+};
+
+static uint8 _xchg_wbuf[FAT_SECTOR_SIZE];
+static uint8 _xchg_rbuf[FAT_SECTOR_SIZE];
+
+// Byte comparison without a C library dependency: 1 if equal
+static int _xchg_equal(const volatile void *a, const void *b, uint32 n)
+{
+    const volatile uint8 *p = (const volatile uint8 *)a;
+    const uint8 *q = (const uint8 *)b;
+
+    while (n--)
+        if (*p++ != *q++)
+            return 0;
+    return 1;
+}
+
+// Resolve one path in the already resolved parent directory 'dir' (the
+// caller checked that the parent of both paths is the same directory).
+static int _xchg_resolve(uint32 dir, const char *name, struct _xchg_entry *x)
+{
+    uint32 io = fatfs_io_error_count();
+    uint32 s;
+    int item, slots, legacy = 0, err = 0, r;
+
+    r = fatfs_lookup_entry(&_fs, dir, name, FATFS_LOOKUP_MUTATE, &x->e, &legacy, &err);
+    if (r < 0)
+    {
+        FL_SET_ERROR(err);
+        return 0;
+    }
+    if (r == 0)
+    {
+        FL_SET_ERROR(FL_ERR_NOT_FOUND);
+        return 0;
+    }
+    if (fatfs_entry_is_dir(&x->e) || (x->e.Attr & (FILE_ATTR_VOLUME_ID | FILE_ATTR_DIRECTORY)))
+    {
+        FL_SET_ERROR(FL_ERR_NOT_FILE);
+        return 0;
+    }
+    // Only plain files (no READ_ONLY, HIDDEN or SYSTEM)
+    if (x->e.Attr & (FILE_ATTR_READ_ONLY | FILE_ATTR_HIDDEN | FILE_ATTR_SYSTEM))
+    {
+        FL_SET_ERROR(FL_ERR_ACCESS);
+        return 0;
+    }
+    x->start = ((uint32)FAT_HTONS(x->e.FstClusHI) << 16) | FAT_HTONS(x->e.FstClusLO);
+    x->size = FAT_HTONL(x->e.FileSize);
+
+    // Location of the (unique, checked by the lookup) short entry
+    for (s = 0; ; s++)
+    {
+        if (!fatfs_dir_sector(&_fs, dir, s))
+            break;
+        slots = fatfs_dir_slots(&_fs, dir, s);
+        for (item = 0; item < slots; item++)
+        {
+            STRUCT_PACKED_VOLATILE struct fat_dir_entry *d =
+                (struct fat_dir_entry *)(_fs.currentsector.sector + FAT_DIR_ENTRY_SIZE * item);
+            if (fatfs_entry_sfn_only(d) && _xchg_equal(d->Name, x->e.Name, FAT_SFN_SIZE_FULL))
+            {
+                x->sector = s;
+                x->item = item;
+                return 1;
+            }
+        }
+    }
+    FL_SET_ERROR(_fl_error_since(io, FL_ERR_NOT_FOUND));
+    return 0;
+}
+
+// Chain check without any write: a non-empty file must have a chain of
+// exactly ceil(size / cluster bytes) valid data clusters ending in an
+// end-of-chain mark; an empty file must have start cluster 0. The walk is
+// bounded by that length (a loop can never reach the end mark at the
+// required position, so it is rejected). On success x->last is the last
+// cluster (0 for an empty file).
+static int _xchg_chain(struct _xchg_entry *x)
+{
+    uint32 cluster_bytes = (uint32)_fs.sectors_per_cluster * FAT_SECTOR_SIZE;
+    uint32 max = fatfs_max_cluster(&_fs);
+    uint32 n, i, c, next;
+
+    x->last = 0;
+    if (x->size == 0)
+    {
+        if (x->start != 0)
+        {
+            FL_SET_ERROR(FL_ERR_CHAIN);
+            return 0;
+        }
+        return 1;
+    }
+    n = (x->size - 1) / cluster_bytes + 1;
+    if (x->start < 2 || x->start > max || n > max - 1)
+    {
+        FL_SET_ERROR(FL_ERR_CHAIN);
+        return 0;
+    }
+    c = x->start;
+    for (i = 1; ; i++)
+    {
+        uint32 io = fatfs_io_error_count();
+
+        next = fatfs_find_next_cluster(&_fs, c);
+        if (fatfs_io_error_count() != io)
+        {
+            FL_SET_ERROR(fatfs_io_error_last());
+            return 0;
+        }
+        if (i == n)
+        {
+            if (next != FAT32_LAST_CLUSTER)
+            {
+                FL_SET_ERROR(FL_ERR_CHAIN);     // longer than the size (or a loop)
+                return 0;
+            }
+            x->last = c;
+            return 1;
+        }
+        // free (0), reserved (1), bad, end mark or out of range: too short/corrupt
+        if (next < 2 || next > max)
+        {
+            FL_SET_ERROR(FL_ERR_CHAIN);
+            return 0;
+        }
+        c = next;
+    }
+}
+
+// 1 if an open handle refers to the short entry 'sfn' of directory 'dir'
+// (compared by entry, not by the path text, so aliases are covered)
+static int _xchg_entry_open(uint32 dir, const uint8 *sfn)
+{
+    struct fat_node *node;
+
+    fat_list_for_each(&_open_file_list, node)
+    {
+        FL_FILE *f = fat_list_entry(node, FL_FILE, list_node);
+        if (f->parentcluster == dir && _xchg_equal(f->shortfilename, sfn, FAT_SFN_SIZE_FULL))
+            return 1;
+    }
+    return 0;
+}
+
+// One exchange write: entry 'x' in directory 'dir' gets (start, size). The
+// sector is read afresh (never from the cache, so a same-sector W2 keeps W1),
+// the entry must still hold its validated values, only the cluster and size
+// fields change, then the sector is written and read back.
+// Returns 1 = confirmed; 0 = not attempted (nothing written, error set);
+// -1 = attempted, not confirmed (error set).
+static int _xchg_write(uint32 dir, const struct _xchg_entry *x, uint32 start, uint32 size)
+{
+    STRUCT_PACKED_VOLATILE struct fat_dir_entry *d;
+    uint32 lba;
+
+    _fs.currentsector.address = FAT32_INVALID_CLUSTER;
+    if (!fatfs_dir_sector(&_fs, dir, x->sector) || x->item >= fatfs_dir_slots(&_fs, dir, x->sector))
+    {
+        _fs.currentsector.address = FAT32_INVALID_CLUSTER;
+        FL_SET_ERROR(FL_ERR_READ);
+        return 0;
+    }
+    lba = _fs.currentsector.address;
+    memcpy(_xchg_wbuf, _fs.currentsector.sector, FAT_SECTOR_SIZE);
+    _fs.currentsector.address = FAT32_INVALID_CLUSTER;
+
+    d = (struct fat_dir_entry *)(_xchg_wbuf + FAT_DIR_ENTRY_SIZE * x->item);
+    if (!_xchg_equal(d, &x->e, sizeof(struct fat_dir_entry)))
+    {
+        FL_SET_ERROR(FL_ERR_READ);      // the entry changed since validation
+        return 0;
+    }
+    d->FstClusHI = FAT_HTONS((uint16)((start >> 16) & 0xFFFF));
+    d->FstClusLO = FAT_HTONS((uint16)(start & 0xFFFF));
+    d->FileSize = FAT_HTONL(size);
+
+    if (!_fs.disk_io.write_media(lba, _xchg_wbuf, 1))
+    {
+        FL_SET_ERROR(FL_ERR_WRITE);
+        return -1;
+    }
+    if (!_fs.disk_io.read_media(lba, _xchg_rbuf, 1))
+    {
+        FL_SET_ERROR(FL_ERR_READ);
+        return -1;
+    }
+    if (!_xchg_equal(_xchg_rbuf, _xchg_wbuf, FAT_SECTOR_SIZE))
+    {
+        FL_SET_ERROR(FL_ERR_WRITE);
+        return -1;
+    }
+    return 1;
+}
+
+// Validation shared by fl_exchange and fl_exchange_check; with dry != 0 it
+// stops after the last check (no write) and reports success as EXCHANGED.
+static int _xchg_run(const char *original, const char *replacement, int *outcome, int dry)
+{
+    static char opath[FATFS_MAX_LONG_FILENAME], oname[FATFS_MAX_LONG_FILENAME];
+    static char rpath[FATFS_MAX_LONG_FILENAME], rname[FATFS_MAX_LONG_FILENAME];
+    static struct _xchg_entry o, r;
+    uint32 odir, rdir;
+    int w;
+
+    // If first call to library, initialise
+    CHECK_FL_INIT();
+
+    FL_RESET_ERRORS();
+
+    if (!outcome)
+    {
+        FL_SET_ERROR(FL_ERR_ARG);
+        return -1;
+    }
+    *outcome = FL_XCHG_REJECTED;
+
+    if (!original || !replacement)
+    {
+        FL_SET_ERROR(FL_ERR_ARG);
+        return -1;
+    }
+    if (!_filelib_valid)
+    {
+        FL_SET_ERROR(FL_ERR_NOT_MOUNTED);
+        return -1;
+    }
+    if (!_fs.disk_io.write_media)
+    {
+        FL_SET_ERROR(FL_ERR_ACCESS);
+        return -1;
+    }
+
+    FL_LOCK(&_fs);
+
+    // Unwritten FAT changes: a traversal could write them back (RV01)
+    if (fatfs_fat_dirty(&_fs))
+    {
+        FL_SET_ERROR(FL_ERR_BUSY);
+        goto out;
+    }
+
+    memset(opath, 0, sizeof(opath)); memset(oname, 0, sizeof(oname));
+    memset(rpath, 0, sizeof(rpath)); memset(rname, 0, sizeof(rname));
+    if (fatfs_split_path((char*)original, opath, sizeof(opath), oname, sizeof(oname)) == -1 ||
+        fatfs_split_path((char*)replacement, rpath, sizeof(rpath), rname, sizeof(rname)) == -1 ||
+        !fatfs_component_valid(oname) || !fatfs_component_valid(rname))
+    {
+        FL_SET_ERROR(FL_ERR_ARG);
+        goto out;
+    }
+
+    // Parent directories, resolved STRICTly for a mutation; compared by cluster
+    if (opath[0] == 0)
+        odir = fatfs_get_root_cluster(&_fs);
+    else if (!_open_directory(opath, &odir, FATFS_LOOKUP_MUTATE, NULL))
+        goto out;
+    if (rpath[0] == 0)
+        rdir = fatfs_get_root_cluster(&_fs);
+    else if (!_open_directory(rpath, &rdir, FATFS_LOOKUP_MUTATE, NULL))
+        goto out;
+    if (odir != rdir)
+    {
+        FL_SET_ERROR(FL_ERR_ARG);           // different directories
+        goto out;
+    }
+
+    if (!_xchg_resolve(odir, oname, &o) || !_xchg_resolve(odir, rname, &r))
+        goto out;
+
+    // Distinct physical entries (short names are unique in a directory, so
+    // equal short names mean the same file reached through two aliases)
+    if (_xchg_equal(o.e.Name, r.e.Name, FAT_SFN_SIZE_FULL))
+    {
+        FL_SET_ERROR(FL_ERR_ARG);
+        goto out;
+    }
+    if (_xchg_entry_open(odir, o.e.Name) || _xchg_entry_open(odir, r.e.Name))
+    {
+        FL_SET_ERROR(FL_ERR_BUSY);
+        goto out;
+    }
+
+    // Chains: valid, exact length, and disjoint. Two valid chains that share
+    // any cluster share every later cluster up to the common end mark (each
+    // FAT entry has one successor), so they are disjoint exactly when their
+    // last clusters differ. Empty files own no cluster.
+    if (!_xchg_chain(&o) || !_xchg_chain(&r))
+        goto out;
+    if (o.last != 0 && o.last == r.last)
+    {
+        FL_SET_ERROR(FL_ERR_CHAIN);
+        goto out;
+    }
+    // The chain walk may have replaced the FAT window; it must still be clean
+    if (fatfs_fat_dirty(&_fs))
+    {
+        FL_SET_ERROR(FL_ERR_BUSY);
+        goto out;
+    }
+
+    if (dry)
+    {
+        *outcome = FL_XCHG_EXCHANGED;   // all preconditions hold; nothing written
+        goto out;
+    }
+
+    // W1: the replacement entry takes the original's chain and size
+    w = _xchg_write(odir, &r, o.start, o.size);
+    if (w == 0)
+    {
+        *outcome = FL_XCHG_UNCHANGED;
+        goto out;
+    }
+    if (w < 0)
+    {
+        *outcome = FL_XCHG_UNCERTAIN_W1;
+        goto out;
+    }
+
+    // W2: the original entry takes the replacement's chain and size
+    w = _xchg_write(odir, &o, r.start, r.size);
+    if (w == 0)
+    {
+        *outcome = FL_XCHG_INCOMPLETE;
+        goto out;
+    }
+    if (w < 0)
+    {
+        *outcome = FL_XCHG_UNCERTAIN_W2;
+        goto out;
+    }
+
+    *outcome = FL_XCHG_EXCHANGED;
+
+out:
+    FL_UNLOCK(&_fs);
+    return *outcome == FL_XCHG_EXCHANGED ? 0 : -1;
+}
+
+int fl_exchange(const char *original, const char *replacement, int *outcome)
+{
+    return _xchg_run(original, replacement, outcome, 0);
+}
+
+int fl_exchange_check(const char *a, const char *b)
+{
+    int outcome;
+
+    return _xchg_run(a, b, &outcome, 1);
+}
+
+//-----------------------------------------------------------------------------
+// FIO-REPLACE (Kilo68k Stage 3D): fl_free_clusters_at_least
+//-----------------------------------------------------------------------------
+int fl_free_clusters_at_least(uint32 need)
+{
+    uint32 c, max, found = 0;
+    int res = 1;
+
+    // If first call to library, initialise
+    CHECK_FL_INIT();
+
+    FL_RESET_ERRORS();
+
+    if (!_filelib_valid)
+    {
+        FL_SET_ERROR(FL_ERR_NOT_MOUNTED);
+        return -1;
+    }
+    if (need == 0)
+        return 1;
+
+    FL_LOCK(&_fs);
+
+    // A FAT window with unwritten changes could be written back while the
+    // scan replaces windows (RV01): refuse instead
+    if (fatfs_fat_dirty(&_fs))
+    {
+        FL_UNLOCK(&_fs);
+        FL_SET_ERROR(FL_ERR_BUSY);
+        return -1;
+    }
+
+    max = fatfs_max_cluster(&_fs);
+    res = 0;
+    for (c = 2; c <= max && c >= 2; c++)
+    {
+        uint32 io = fatfs_io_error_count();
+        uint32 v = fatfs_find_next_cluster(&_fs, c);
+
+        if (fatfs_io_error_count() != io)
+        {
+            FL_SET_ERROR(fatfs_io_error_last());
+            res = -1;
+            break;
+        }
+        if (v == 0 && ++found >= need)
+        {
+            res = 1;
+            break;
+        }
+    }
+
+    FL_UNLOCK(&_fs);
+    return res;
+}
+//-----------------------------------------------------------------------------
 // FIO-SAVE-L1 (R15/R27): fl_get_geometry: copy of the attached geometry
 //-----------------------------------------------------------------------------
 int fl_get_geometry(struct fl_geometry *out)

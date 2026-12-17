@@ -247,3 +247,24 @@ build/test-lineedit: $(LINEEDIT_SOURCES) $(LINEEDIT_HEADERS) Makefile
 build/test-lineedit-sanitize: $(LINEEDIT_SOURCES) $(LINEEDIT_HEADERS) Makefile
 	mkdir -p build
 	$(HOST_CC) -I.. $(CFLAGS) -fno-omit-frame-pointer -fsanitize=address,undefined -fno-sanitize-recover=all $(LINEEDIT_SOURCES) -o $@
+
+# Stage 3B FAT-EXCHANGE: fl_exchange against the REAL library (hostlib objects)
+# over copies of the mkfat FAT16/FAT32 fixtures, with an in-memory medium and
+# deterministic write/read faults. Images of representative cases go to
+# build/xchg_out for fatcheck / fsck.fat -n.
+XCHG_FLAGS = -std=c11 -g -O1 -Wall -Wextra -Werror -Wno-unused-function -Wno-unused-parameter $(HOSTLIB_DEFS) -I../../libs/src/sdfat/include
+
+.PHONY: test-fat-exchange sanitize-fat-exchange
+test-fat-exchange: build/test-fat-exchange build/fixtures/fixtures.json
+	rm -rf build/xchg_out && mkdir -p build/xchg_out
+	./build/test-fat-exchange build/fixtures build/xchg_out
+
+sanitize-fat-exchange: build/test-fat-exchange-sanitize build/fixtures/fixtures.json
+	rm -rf build/xchg_out && mkdir -p build/xchg_out
+	./build/test-fat-exchange-sanitize build/fixtures build/xchg_out
+
+build/test-fat-exchange: test_fat_exchange.c $(HOSTLIB_OBJS) Makefile
+	$(HOST_CC) $(XCHG_FLAGS) test_fat_exchange.c $(HOSTLIB_OBJS) -o $@
+
+build/test-fat-exchange-sanitize: test_fat_exchange.c $(HOSTLIB_SAN_OBJS) Makefile
+	$(HOST_CC) $(XCHG_FLAGS) $(SAN) test_fat_exchange.c $(HOSTLIB_SAN_OBJS) -o $@

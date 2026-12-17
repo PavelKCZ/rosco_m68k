@@ -220,6 +220,58 @@ void*               fl_fcreate(const char *path);
 // FL_ERR_BUSY: unwritten FAT changes are pending (FIO-SAVE-L1-B-R1 RV01; a
 // traversal could otherwise write them back). Never writes, never flushes.
 int                 fl_lookup(const char *path, int policy, struct fl_lookup_result *out);
+// FAT-EXCHANGE (Kilo68k Stage 3B): exchange the data of two existing, closed
+// regular files in the SAME directory by swapping (start cluster, file size)
+// of their short directory entries. Names, long-name entries, short aliases,
+// attributes and timestamps stay; no file is created, renamed or deleted; no
+// FAT entry, FSInfo or data sector is written; no cluster is allocated or
+// freed. Exactly two directory-sector writes, in this order:
+//   W1: replacement entry <- (original start cluster, original size)
+//   W2: original entry    <- (replacement start cluster, replacement size)
+// Each write re-reads its sector from the medium (a same-sector W2 keeps W1),
+// rewrites only the 8 bytes of FstClusHI (entry offsets 20-21), FstClusLO
+// (26-27) and FileSize (28-31), writes it and reads it back. On FAT16 the
+// high cluster word is always written as 0, so its bytes never change.
+// Refused before any write (outcome FL_XCHG_REJECTED, error in fl_last_error):
+// FL_ERR_ARG (bad path, different directories, the same file twice, also via
+// an alias), FL_ERR_NOT_MOUNTED, FL_ERR_ACCESS (read-only attach; READ_ONLY,
+// HIDDEN or SYSTEM file), FL_ERR_NOT_FOUND, FL_ERR_NOT_FILE, FL_ERR_NOT_DIR,
+// FL_ERR_AMBIGUOUS, FL_ERR_BUSY (either file open; unwritten FAT changes),
+// FL_ERR_READ, FL_ERR_CHAIN (empty file with a cluster, non-empty file without
+// one, a chain that is not exactly ceil(size / cluster) valid clusters ending
+// in an end mark, or two chains that share clusters).
+// Not a transaction and not power-loss safe. Disjointness is checked only
+// between the two files: another entry sharing a chain is not detected.
+#define FL_XCHG_REJECTED        0   // refused before any write attempt
+#define FL_XCHG_UNCHANGED       1   // validated; W1 not attempted (sector re-read failed)
+#define FL_XCHG_EXCHANGED       2   // W1 and W2 written and read back identical
+#define FL_XCHG_INCOMPLETE      3   // W1 confirmed; W2 not attempted. Both entries
+                                    // reference the original chain (cross-link) and
+                                    // the replacement chain has no entry
+#define FL_XCHG_UNCERTAIN_W1    4   // W1 attempted, not confirmed: the replacement
+                                    // entry is unknown; the original entry is untouched
+#define FL_XCHG_UNCERTAIN_W2    5   // W1 confirmed, W2 attempted, not confirmed: the
+                                    // original entry is unknown
+// Returns 0 only for FL_XCHG_EXCHANGED, else -1; *outcome is always set.
+// After INCOMPLETE or UNCERTAIN_* the caller must stop writing to the volume
+// (no remove, no retry, no rollback) and have the card checked; the library
+// itself keeps no write inhibit. A caller whose write callback can prove that
+// it refused a call before any device write may treat UNCERTAIN_W1 as
+// UNCHANGED and UNCERTAIN_W2 as INCOMPLETE; nothing else may be inferred from
+// a failed write.
+int                 fl_exchange(const char *original, const char *replacement, int *outcome);
+// FIO-REPLACE (Stage 3D): the complete fl_exchange validation (paths, same
+// directory, distinct closed regular files without READ_ONLY/HIDDEN/SYSTEM,
+// exact chains, disjoint chains, no unwritten FAT changes) without any write.
+// 0 = an exchange of these two files would be attempted; -1 = refused, error
+// in fl_last_error (same codes as fl_exchange).
+int                 fl_exchange_check(const char *a, const char *b);
+// FIO-REPLACE (Stage 3D): 1 if the volume has at least 'need' free clusters,
+// 0 if fewer, -1 on error (FL_ERR_NOT_MOUNTED, FL_ERR_BUSY: unwritten FAT
+// changes, FL_ERR_READ). Scans the FAT from cluster 2 and stops as soon as
+// 'need' free clusters are found (the whole FAT only when space is short).
+// Never writes; FSInfo is not used (its count may be invalid).
+int                 fl_free_clusters_at_least(uint32 need);
 // Copy of the geometry of the attached volume (struct fl_geometry in
 // fat_access.h). 0, or -1 with FL_ERR_ARG / FL_ERR_NOT_MOUNTED. No I/O.
 int                 fl_get_geometry(struct fl_geometry *out);

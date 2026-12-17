@@ -17,6 +17,7 @@
 #include "prompt.h"
 #include "ansi.h"
 #include "hostsd.h"
+#include "fileio.h"
 
 int kmain(void);
 
@@ -317,21 +318,20 @@ static void test_ctrl_s_named(void) {
     reset("f32x");
     push(CTRL_O); push(GAP); type("/N.TXT"); push(ENTER); push(GAP);
     push(GAP); push(CTRL_S); push(GAP);                         /* clean */
-    type("z"); push(GAP); push(CTRL_S); push(GAP);              /* dirty */
+    type("z"); push(GAP); push(CTRL_S); push(GAP); push(GAP);   /* dirty: Stage 3D replace */
     push(CTRL_W); push(GAP); push(ENTER); push(GAP);            /* prefill /N.TXT: exists */
     push(CTRL_W); push(GAP); push(ESC); push(GAP);              /* cancel */
     push(CTRL_Q);
     run();
     f = find25(0, "OPENED 10 B");
     f = find25(f, "NO CHANGES TO SAVE");
-    f = find25(f, "OVERWRITE NOT SUPPORTED YET; USE Ctrl-W TO SAVE AS A NEW FILE");
+    f = find25(f, "SAVED AND VERIFIED 11 B LF CRC=");
     f = find25(f, "Save as: /N.TXT");
     assert(frames[f].col == 16);
     f = find25(f, "NOT SAVED: /N.TXT EXISTS (NO OVERWRITE); NOTHING WRITTEN");
     f = find25(f, "SAVE CANCELLED");
     assert(strcmp(row(f, 1), "znon-empty") == 0);
-    assert(hsd.writes == 0);
-    printf("PASS UI-CTRL-S: named clean/dirty, full-name prefill, existing target refused, Esc cancel, no write\n");
+    printf("PASS UI-CTRL-S: named clean (no change), named dirty (verified replace), full-name prefill, existing target refused, Esc cancel\n");
 }
 
 static void test_mixed(void) {
@@ -623,6 +623,669 @@ static void test_transport_failure(void) {
     printf("PASS UI-TRANSPORT (A8.3): failure in the writable phase completes, verifies and commits; in the read-only preflight it refuses with no write; before card access nothing is touched; truthful fatal exit texts\n");
 }
 
+/* ---------------- Stage 3C: on-disk identity with the REAL library ---------------- */
+/* The entry and raw bytes of path on the current image (read-only attach). */
+static void truth(const char *path, struct doc_disk *t) {
+    static unsigned char buf[512];
+    struct fl_lookup_result lk;
+    void *f;
+    int n;
+    fio_unmount();
+    fl_shutdown();
+    assert(fl_attach_media(fio_media_read, NULL) == FAT_INIT_OK);
+    assert(fl_lookup(path, FL_LOOKUP_STRICT, &lk) == 0 && lk.kind == FL_LOOKUP_FILE);
+    memset(t, 0, sizeof(*t));
+    t->valid = 1;
+    t->attr = lk.attr;
+    memcpy(t->sfn, lk.sfn, 11);
+    t->size = lk.size;
+    t->start_cluster = lk.start_cluster;
+    f = fl_fopen(path, "r");
+    assert(f);
+    while ((n = fl_fread(buf, 1, sizeof(buf), f)) > 0) t->crc32 = fio_crc32(t->crc32, buf, (uint32_t)n);
+    assert(fl_fclose(f) == 0);
+    fl_shutdown();
+}
+
+static int disk_same(const struct doc_disk *a, const struct doc_disk *b) {
+    return docid_disk_compare(a, b, 1) == DOC_DISK_MATCH && a->attr == b->attr;
+}
+
+static void open_cmd(const char *path) {
+    push(CTRL_O); push(GAP); push(CTRL_U); type(path); push(ENTER); push(GAP); push(GAP);
+}
+
+static void test_disk_identity(void) {
+    struct doc_disk t, base;
+    const struct docid *d = docid_get();
+    static const char crlf_raw[] = "alpha\r\nbeta\r\n";
+
+    /* Open: raw baseline of a CRLF file, real entry metadata; quit clean */
+    reset("f32x");
+    open_cmd("/crlf.txt");                                  /* case-insensitive name */
+    push(CTRL_Q);
+    run();
+    find25(0, "OPENED 11 B");
+    truth("/CRLF.TXT", &t);
+    assert(d->disk.valid && disk_same(&d->disk, &t) && d->origin == DOC_OPENED);
+    assert(d->disk.size == 13 && d->disk.crc32 == fio_crc32(0, crlf_raw, 13) && d->disk.start_cluster >= 2);
+    assert(memcmp(d->disk.sfn, "CRLF    TXT", 11) == 0 && !d->disk.legacy);
+    base = d->disk;
+
+    /* Edits, cancelled and refused Save As, failed and cancelled Open keep it */
+    reset("f32x");
+    open_cmd("/CRLF.TXT");
+    type("x"); push(GAP); push(ENTER); push(GAP); push(BS); push(GAP);
+    push(CTRL_W); push(GAP); push(ESC); push(GAP); push(GAP);               /* cancelled */
+    push(CTRL_W); push(GAP); push(ENTER); push(GAP); push(GAP);             /* exists: refused */
+    push(CTRL_O); push(GAP); type("y"); push(GAP); push(CTRL_U); type("/MISSING.TXT"); push(ENTER);
+    push(GAP); push(GAP);                                                   /* failed Open */
+    push(CTRL_O); push(GAP); type("y"); push(GAP); push(ESC); push(GAP); push(GAP);   /* cancelled */
+    push(CTRL_Q);
+    run();
+    find25(0, "SAVE CANCELLED");
+    find25(0, "NOT SAVED: /CRLF.TXT EXISTS (NO OVERWRITE); NOTHING WRITTEN");
+    find25(0, "OPEN FAILED: CANNOT OPEN FILE; TEXT UNCHANGED");
+    find25(0, "OPEN CANCELLED");
+    assert(disk_same(&d->disk, &base) && d->origin == DOC_OPENED && strcmp(d->name, "/CRLF.TXT") == 0);
+    assert(hsd.writes == 0);
+
+    /* Save As of the edited CRLF document: baseline of the new file as written */
+    reset("f32x");
+    open_cmd("/CRLF.TXT");
+    type("x"); push(GAP);
+    push(CTRL_W); push(GAP); push(CTRL_U); type("/NEW.TXT"); push(ENTER); push(GAP); push(GAP);
+    push(CTRL_Q);
+    run();
+    find25(0, "SAVED AND VERIFIED 14 B CRLF");
+    truth("/NEW.TXT", &t);
+    assert(disk_same(&d->disk, &t) && d->origin == DOC_SAVED && strcmp(d->name, "/NEW.TXT") == 0);
+    assert(t.size == 14 && t.crc32 == fio_crc32(0, "xalpha\r\nbeta\r\n", 14));
+    assert(memcmp(d->disk.sfn, "NEW     TXT", 11) == 0 && d->disk.start_cluster != base.start_cluster);
+
+    /* Mixed file: raw baseline of the mixed bytes; confirmed Save As as LF */
+    reset("f32x");
+    open_cmd("/MIX.TXT");
+    push(CTRL_Q);
+    run();
+    truth("/MIX.TXT", &t);
+    assert(disk_same(&d->disk, &t) && t.crc32 == fio_crc32(0, "one\ntwo\r\nthree", 14));
+    reset("f32x");
+    open_cmd("/MIX.TXT");
+    push(CTRL_W); push(GAP); push(CTRL_U); type("/LF.TXT"); push(ENTER); push(GAP); push(GAP);
+    type("y"); push(GAP); push(GAP);
+    push(CTRL_Q);
+    run();
+    find25(0, "SAVED AND VERIFIED 13 B LF");
+    truth("/LF.TXT", &t);
+    assert(disk_same(&d->disk, &t) && t.crc32 == fio_crc32(0, "one\ntwo\nthree", 13));
+
+    /* Another Open replaces the baseline; empty file: start cluster 0; long name */
+    reset("f32x");
+    open_cmd("/CRLF.TXT");
+    open_cmd("/E.TXT");
+    push(CTRL_Q);
+    run();
+    truth("/E.TXT", &t);
+    assert(disk_same(&d->disk, &t) && t.size == 0 && t.start_cluster == 0 && t.crc32 == 0);
+    reset("f32x");
+    open_cmd("/a long filename.txt");
+    push(CTRL_Q);
+    run();
+    truth("/a long filename.txt", &t);
+    assert(disk_same(&d->disk, &t) && memcmp(d->disk.sfn, "ALONGF~1TXT", 11) == 0);
+
+    /* A failed (gate) Save As after Open keeps the Open baseline */
+    reset("f32x");
+    open_cmd("/CRLF.TXT");
+    type("q"); push(GAP);
+    push(CTRL_W); push(GAP); push(CTRL_U); type("/W.TXT"); push(ENTER); push(GAP); push(GAP);
+    push(CTRL_Q);
+    hsd.fail_write_at = 2;
+    run();
+    find25(0, "SAVE FAILED: WRITE ERROR AT LBA ");
+    assert(disk_same(&d->disk, &base) && d->origin == DOC_OPENED && strcmp(d->name, "/CRLF.TXT") == 0);
+
+    /* A partial Save As (clean disk full) on an unnamed document: no baseline */
+    reset("f16full3");
+    {
+        unsigned int i;
+        for (i = 0; i < 4000; ++i) {
+            push(i % 40 == 39 ? ENTER : 'q');
+            if (i % 32 == 31) push(GAP);
+        }
+    }
+    push(GAP); push(CTRL_W); push(GAP); push(CTRL_U); type("/FULL.TXT"); push(ENTER); push(GAP); push(GAP);
+    push(CTRL_Q);
+    run();
+    find25(0, "SAVE FAILED: DISK FULL; PARTIAL FILE KEPT");
+    assert(!d->disk.valid && d->name[0] == 0 && d->origin == DOC_NEW);
+    printf("PASS 3C-IDENTITY: Open/Save As baselines equal the real entries and raw bytes; edits, cancel, refusal, failed Open, gate failure keep them; partial save gives none\n");
+}
+
+/* ---------------- Stage 3D: verified replacement (REAL library) ---------------- */
+const struct fsave_replace_report *save_test_replace_report(void);
+#define RR save_test_replace_report()
+
+/* Direct library access to the image (setup/inspection only; bypasses the
+ * SD layer, so hsd counters are not touched). */
+static int h_read(uint32 lba, uint8 *buf, uint32 n) {
+    if (lba + n > hsd.sectors) return 0;
+    memcpy(buf, hsd.img + (size_t)lba * 512U, (size_t)n * 512U);
+    return 1;
+}
+static int h_write(uint32 lba, uint8 *buf, uint32 n) {
+    if (lba + n > hsd.sectors) return 0;
+    memcpy(hsd.img + (size_t)lba * 512U, buf, (size_t)n * 512U);
+    return 1;
+}
+static struct fl_geometry hgeo;
+static void lib_begin(int writable) {
+    fio_unmount();
+    fl_shutdown();
+    assert(fl_attach_media(h_read, writable ? h_write : NULL) == FAT_INIT_OK);
+    assert(fl_get_geometry(&hgeo) == 0);
+}
+static void lib_end(void) { fl_shutdown(); }
+
+static void lib_make(const char *path, const char *data, uint32_t n) {
+    void *h = fl_fcreate(path);
+    assert(h);
+    if (n) assert(fl_fwrite(data, 1, (int)n, h) == (int)n);
+    assert(fl_fclose(h) == 0);
+}
+
+/* 1 if path exists (any kind); the entry in *lk */
+static int lib_lookup(const char *path, struct fl_lookup_result *lk) {
+    assert(fl_lookup(path, FL_LOOKUP_STRICT, lk) == 0);
+    return lk->kind != FL_LOOKUP_NONE;
+}
+
+static uint32_t lib_read(const char *path, unsigned char *buf, uint32_t max) {
+    void *f = fl_fopen(path, "r");
+    int n;
+    assert(f);
+    n = fl_fread(buf, 1, (int)max, f);
+    assert(fl_fclose(f) == 0);
+    return n < 0 ? 0 : (uint32_t)n;
+}
+
+static uint32_t fat_entry(uint32_t c) {
+    const unsigned char *f = hsd.img + (size_t)hgeo.fat_active_lba * 512U;
+    if (hgeo.fat_type == 16) return (uint32_t)(f[c * 2] | f[c * 2 + 1] << 8);
+    return ((uint32_t)f[c * 4] | (uint32_t)f[c * 4 + 1] << 8 | (uint32_t)f[c * 4 + 2] << 16 |
+            (uint32_t)f[c * 4 + 3] << 24) & 0x0FFFFFFFUL;
+}
+static unsigned chain(uint32_t start, uint32_t *list, unsigned max) {
+    unsigned n = 0;
+    uint32_t eoc = hgeo.fat_type == 16 ? 0xFFF8U : 0x0FFFFFF8UL;
+    while (start >= 2 && start < eoc && n < max) { list[n++] = start; start = fat_entry(start); }
+    return n;
+}
+
+/* Byte offset of the live short entry with this name (unique) in the image. */
+static size_t entry_off(const uint8_t *sfn) {
+    size_t off, found = 0;
+    int n = 0;
+    for (off = (size_t)hgeo.lba_begin * 512U; off + 32 <= (size_t)hsd.sectors * 512U; off += 32)
+        if (memcmp(hsd.img + off, sfn, 11) == 0 && hsd.img[off + 11] != 0x0F && hsd.img[off] != 0xE5) {
+            found = off; ++n;
+        }
+    assert(n == 1);
+    return found;
+}
+
+struct before { struct fl_lookup_result lk; uint32_t chain[2048]; unsigned n; uint32_t other_crc; };
+static struct before pre;
+
+static void snap_before(const char *path, const char *other) {
+    static unsigned char buf[300000];
+    struct fl_lookup_result o;
+    lib_begin(0);
+    assert(lib_lookup(path, &pre.lk) && pre.lk.kind == FL_LOOKUP_FILE);
+    pre.n = chain(pre.lk.start_cluster, pre.chain, 2048);
+    pre.other_crc = 0;
+    if (other) {
+        assert(lib_lookup(other, &o));
+        pre.other_crc = fio_crc32(0, buf, lib_read(other, buf, sizeof(buf)));
+    }
+    lib_end();
+}
+
+/* After a successful replacement: content, name/SFN kept, identity, TMP gone,
+ * old chain free, unrelated file unchanged. */
+static void check_replaced(const char *path, const char *tmp, const char *want, uint32_t want_n,
+                           const char *other) {
+    static unsigned char buf[300000];
+    struct fl_lookup_result lk, t;
+    const struct docid *d = docid_get();
+    unsigned i;
+    uint32_t n;
+    lib_begin(0);
+    assert(lib_lookup(path, &lk) && lk.kind == FL_LOOKUP_FILE);
+    assert(memcmp(lk.sfn, pre.lk.sfn, 11) == 0 && lk.attr == pre.lk.attr);
+    n = lib_read(path, buf, sizeof(buf));
+    assert(n == want_n && lk.size == want_n && memcmp(buf, want, want_n) == 0);
+    assert(!lib_lookup(tmp, &t));
+    for (i = 0; i < pre.n; ++i) assert(fat_entry(pre.chain[i]) == 0);     /* old chain released */
+    assert(want_n == 0 ? lk.start_cluster == 0 : lk.start_cluster != pre.lk.start_cluster || pre.n == 0);
+    if (other) assert(fio_crc32(0, buf, lib_read(other, buf, sizeof(buf))) == pre.other_crc);
+    lib_end();
+    assert(d->origin == DOC_SAVED && strcmp(d->name, path) == 0 && d->disk.valid);
+    assert(d->disk.size == want_n && d->disk.crc32 == fio_crc32(0, want, want_n) &&
+           d->disk.start_cluster == lk.start_cluster && memcmp(d->disk.sfn, pre.lk.sfn, 11) == 0);
+    assert(RR->status == FREP_OK && !fsave_writes_blocked());
+}
+
+static void open_edit_save(const char *path, const char *keys) {
+    open_cmd(path);
+    if (keys) { type(keys); push(GAP); }
+    push(CTRL_S); push(GAP); push(GAP);
+}
+
+static void setup_fragmented(void) {
+    static char a[65536], b[65536];
+    void *ha, *hb;
+    uint32_t c = (uint32_t)hgeo.sectors_per_cluster * 512U, oa = 0, ob = 0, i;
+    for (i = 0; i < sizeof(a); ++i) { a[i] = (char)('a' + i % 26); b[i] = (char)('A' + i % 26); }
+    for (i = 79; i < sizeof(a); i += 80) a[i] = b[i] = '\n';
+    assert(6U * c <= sizeof(a));
+    ha = fl_fcreate("/FRAGA.TXT"); hb = fl_fcreate("/FRAGB.TXT");
+    assert(ha && hb);
+    while (oa < 6U * c || ob < 4U * c) {
+        if (oa < 6U * c) { assert(fl_fwrite(a + oa, 1, (int)c, ha) == (int)c); oa += c; }
+        if (ob < 4U * c) { assert(fl_fwrite(b + ob, 1, (int)c, hb) == (int)c); ob += c; }
+    }
+    assert(fl_fclose(ha) == 0 && fl_fclose(hb) == 0);
+    assert(fl_createdirectory("/Sub dir") == 1);
+    lib_make("/Sub dir/A long name in a subdirectory.txt", "line one\nline two\n", 18);
+}
+
+static void test_replace_success(void) {
+    static char big[12000];
+    unsigned i;
+    /* shorter (dirty after deletions), unrelated file kept */
+    reset("f32x");
+    snap_before("/N.TXT", "/CRLF.TXT");
+    open_cmd("/N.TXT");
+    push(ESC); push('['); push('3'); push('~'); push(GAP);              /* Delete: 'n' */
+    push(CTRL_S); push(GAP); push(GAP); push(CTRL_Q);
+    run();
+    find25(0, "SAVED AND VERIFIED 9 B LF CRC=");
+    check_replaced("/N.TXT", "/KILOSAVE.TMP", "on-empty\n", 9, "/CRLF.TXT");
+    assert(strcmp(exit_line(), "Kilo68k: exited (text matches verified save)") == 0);
+    assert(RR->x.w.attempted == 2);                                        /* W1, W2 */
+    hostsd_save("build/out/r_short.img");
+
+    /* longer (several clusters), CRLF kept */
+    reset("f32x");
+    snap_before("/CRLF.TXT", "/N.TXT");
+    open_cmd("/CRLF.TXT");
+    push(ESC); push('['); push('B'); push(ESC); push('['); push('B'); push(GAP);   /* to the end */
+    for (i = 0; i < 6000; ++i) { push(i % 60 == 59 ? ENTER : 'k'); if (i % 32 == 31) push(GAP); }
+    push(GAP); push(CTRL_S); push(GAP); push(GAP); push(CTRL_Q);
+    run();
+    {
+        uint32_t n = 0;
+        memcpy(big, "alpha\r\nbeta\r\n", 13); n = 13;
+        for (i = 0; i < 6000; ++i) {
+            if (i % 60 == 59) { big[n++] = '\r'; big[n++] = '\n'; } else big[n++] = 'k';
+        }
+        find25(0, "SAVED AND VERIFIED ");
+        check_replaced("/CRLF.TXT", "/KILOSAVE.TMP", big, n, "/N.TXT");
+        assert(n > 4096);
+    }
+    hostsd_save("build/out/r_long.img");
+
+    /* same length, repeated Ctrl-S, mixed -> LF with confirmation */
+    reset("f32x");
+    snap_before("/MIX.TXT", NULL);
+    open_cmd("/MIX.TXT");
+    type("X"); push(GAP);
+    push(CTRL_S); push(GAP); type("y"); push(GAP); push(GAP);            /* mixed: LF */
+    push(BS); push(GAP); type("Y"); push(GAP);                            /* same length again */
+    push(CTRL_S); push(GAP); push(GAP); push(CTRL_Q);
+    run();
+    find25(0, "Mixed line endings will be saved as LF only.");
+    find25(find25(0, "SAVED AND VERIFIED 14 B LF"), "SAVED AND VERIFIED 14 B LF");
+    pre.n = 0;                                        /* the 1st save's chain was replaced again */
+    check_replaced("/MIX.TXT", "/KILOSAVE.TMP", "Yone\ntwo\nthree", 14, NULL);
+
+    /* empty replacement and empty original */
+    reset("f32x");
+    snap_before("/N.TXT", NULL);
+    open_cmd("/N.TXT");
+    for (i = 0; i < 12; ++i) { push(ESC); push('['); push('3'); push('~'); }
+    push(GAP); push(CTRL_S); push(GAP); push(GAP); push(CTRL_Q);
+    run();
+    find25(0, "SAVED AND VERIFIED 0 B LF");
+    check_replaced("/N.TXT", "/KILOSAVE.TMP", "", 0, NULL);
+    reset("f32x");
+    snap_before("/E.TXT", NULL);
+    open_edit_save("/E.TXT", "now text");
+    push(CTRL_Q);
+    run();
+    check_replaced("/E.TXT", "/KILOSAVE.TMP", "now text", 8, NULL);
+
+    /* long name (SFN alias kept), subdirectory, Save As then Ctrl-S */
+    reset("f32x");
+    snap_before("/a long filename.txt", NULL);
+    open_edit_save("/a long filename.txt", "+");
+    push(CTRL_Q);
+    run();
+    check_replaced("/a long filename.txt", "/KILOSAVE.TMP", "+alias\n", 7, NULL);
+    assert(memcmp(docid_get()->disk.sfn, "ALONGF~1TXT", 11) == 0);
+    reset("f32x");
+    snap_before("/SRC.C/X.TXT", "/N.TXT");
+    open_edit_save("/SRC.C/X.TXT", "in ");
+    push(CTRL_Q);
+    run();
+    check_replaced("/SRC.C/X.TXT", "/SRC.C/KILOSAVE.TMP", "in inside\n", 10, "/N.TXT");
+    reset("f32");
+    type("first"); push(GAP);
+    push(CTRL_W); push(GAP); push(CTRL_U); type("/NEW.TXT"); push(ENTER); push(GAP); push(GAP);
+    type("!"); push(GAP); push(CTRL_S); push(GAP); push(GAP);
+    push(CTRL_S); push(GAP); push(GAP);                                    /* clean: no change */
+    push(CTRL_Q);
+    run();
+    find25(0, "SAVED AND VERIFIED 5 B LF");
+    find25(find25(0, "SAVED AND VERIFIED 6 B LF"), "NO CHANGES TO SAVE");
+    {
+        static unsigned char b2[16];
+        struct fl_lookup_result lk, t;
+        lib_begin(0);
+        assert(lib_lookup("/NEW.TXT", &lk) && !lib_lookup("/KILOSAVE.TMP", &t));
+        assert(lib_read("/NEW.TXT", b2, sizeof(b2)) == 6 && memcmp(b2, "first!", 6) == 0);
+        lib_end();
+    }
+
+    /* FAT16: fragmented chains, long name in a subdirectory */
+    reset("f16");
+    lib_begin(1); setup_fragmented(); lib_end();
+    snap_before("/FRAGA.TXT", "/FRAGB.TXT");
+    assert(pre.n == 6 && pre.chain[1] != pre.chain[0] + 1U);               /* really fragmented */
+    open_edit_save("/FRAGA.TXT", "Z");
+    push(CTRL_Q);
+    run();
+    {
+        static char want[65537];
+        uint32_t c = (uint32_t)hgeo.sectors_per_cluster * 512U;
+        want[0] = 'Z';
+        for (i = 0; i < 6U * c; ++i) want[i + 1] = (char)(i % 80 == 79 ? '\n' : 'a' + i % 26);
+        check_replaced("/FRAGA.TXT", "/KILOSAVE.TMP", want, 6U * c + 1U, "/FRAGB.TXT");
+    }
+    reset("f16");
+    lib_begin(1); setup_fragmented(); lib_end();
+    snap_before("/Sub dir/A long name in a subdirectory.txt", "/FRAGB.TXT");
+    open_edit_save("/Sub dir/A long name in a subdirectory.txt", "0 ");
+    push(CTRL_Q);
+    run();
+    check_replaced("/Sub dir/A long name in a subdirectory.txt", "/Sub dir/KILOSAVE.TMP",
+                   "0 line one\nline two\n", 20, "/FRAGB.TXT");
+    hostsd_save("build/out/r_f16_sub.img");
+    printf("PASS 3D-SUCCESS: shorter/longer/same/empty/empty-original, LF/CRLF/mixed, SFN/LFN, subdirectory, fragmented FAT16, repeated, Save As then Ctrl-S, clean Ctrl-S\n");
+}
+
+/* ---- refusals and faults ---- */
+static uint32_t fail_init_no, mutate_init_no;
+static void (*mutate)(void);
+static void phase_hook(uint32_t n) {
+    hsd.init_fail = n == fail_init_no;
+    if (n == mutate_init_no && mutate) mutate();
+}
+static size_t n_off;            /* entry of /N.TXT in the image */
+static void m_delete(void) { hsd.img[n_off] = 0xE5; }
+static void m_size(void) { hsd.img[n_off + 28] ^= 0x01; }
+static void m_start(void) { hsd.img[n_off + 26] ^= 0x01; }
+static void m_ro(void) { hsd.img[n_off + 11] |= 0x01; }
+static void m_hidden(void) { hsd.img[n_off + 11] |= 0x02; }
+static void m_data(void) {       /* same length and metadata, other content */
+    size_t lba = hgeo.data_lba + (size_t)(pre.lk.start_cluster - 2U) * hgeo.sectors_per_cluster;
+    hsd.img[lba * 512U + 3] ^= 0x20;
+}
+
+static void arm(uint32_t fail_init, uint32_t mutate_init, void (*m)(void)) {
+    fail_init_no = fail_init;
+    mutate_init_no = mutate_init;
+    mutate = m;
+    hsd.on_init = phase_hook;
+}
+
+static void add_fillers(void) {
+    char name[16];
+    unsigned i;
+    lib_begin(1);
+    for (i = 0; i < 20; ++i) { snprintf(name, sizeof(name), "/P%02u.TXT", i); lib_make(name, "", 0); }
+    lib_end();
+}
+
+/* f32x + fillers, Open /N.TXT, type z, Ctrl-S; then the extra commands */
+static void fault_script(const char *extra) {
+    reset("f32x");
+    add_fillers();
+    snap_before("/N.TXT", "/CRLF.TXT");
+    n_off = entry_off(pre.lk.sfn);
+    open_cmd("/N.TXT");
+    type("z"); push(GAP);
+    push(CTRL_S); push(GAP); push(GAP);
+    if (extra && strcmp(extra, "retry") == 0) {
+        push(CTRL_S); push(GAP); push(GAP);                 /* blocked or refused again */
+        push(CTRL_W); push(GAP); push(GAP);
+        push(ESC); push(GAP); push(GAP);                    /* (cancels a prompt if one opened) */
+    }
+    push(CTRL_Q);
+}
+
+static void expect_original(void) {
+    static unsigned char b[64];
+    struct fl_lookup_result lk;
+    lib_begin(0);
+    assert(lib_lookup("/N.TXT", &lk) && lk.start_cluster == pre.lk.start_cluster && lk.size == 10);
+    assert(lib_read("/N.TXT", b, sizeof(b)) == 10 && memcmp(b, "non-empty\n", 10) == 0);
+    lib_end();
+}
+static int tmp_exists(void) {
+    struct fl_lookup_result lk;
+    int r;
+    lib_begin(0); r = lib_lookup("/KILOSAVE.TMP", &lk); lib_end();
+    return r;
+}
+
+static void test_replace_refusals(void) {
+    struct { const char *name; uint32_t init; void (*m)(void); const char *msg; } cases[] = {
+        { "missing", 2, m_delete, "NOT SAVED: FILE NO LONGER ON CARD; USE Ctrl-W" },
+        { "length", 2, m_size, "NOT SAVED: FILE CHANGED ON CARD; USE Ctrl-W" },
+        { "crc", 2, m_data, "NOT SAVED: FILE CHANGED ON CARD; USE Ctrl-W" },
+        { "start", 2, m_start, "NOT SAVED: FILE CHANGED ON CARD; USE Ctrl-W" },
+        { "readonly", 2, m_ro, "NOT SAVED: FILE IS READ-ONLY, HIDDEN OR SYSTEM; USE Ctrl-W" },
+        { "hidden", 2, m_hidden, "NOT SAVED: FILE IS READ-ONLY, HIDDEN OR SYSTEM; USE Ctrl-W" },
+    };
+    unsigned i;
+    for (i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        fault_script("retry");
+        arm(0, cases[i].init, cases[i].m);
+        run();
+        hsd.on_init = NULL;
+        find25(0, cases[i].msg);
+        if (hsd.writes != 0 || fsave_writes_blocked() || RR->status != FREP_REFUSED) {
+            fprintf(stderr, "refusal %s: writes %u status %d\n", cases[i].name, hsd.writes, RR->status);
+            abort();
+        }
+        assert(docid_get()->origin == DOC_OPENED);
+    }
+    /* KILOSAVE.TMP exists (exact and as a case variant of a long name) */
+    {
+        static const char *names[2] = { "/KILOSAVE.TMP", "/Kilosave.tmp" };
+        for (i = 0; i < 2; ++i) {
+            fault_script(NULL);
+            lib_begin(1); lib_make(names[i], "x", 1); lib_end();
+            run();
+            find25(0, "NOT SAVED: KILOSAVE.TMP EXISTS IN THAT FOLDER");
+            assert(hsd.writes == 0 && RR->reason == FR_TMPEXISTS);
+        }
+    }
+    /* the document is KILOSAVE.TMP itself */
+    reset("f32x");
+    lib_begin(1); lib_make("/KILOSAVE.TMP", "t\n", 2); lib_end();
+    open_edit_save("/kilosave.tmp", "q");
+    push(CTRL_Q);
+    run();
+    find25(0, "NOT SAVED: KILOSAVE.TMP IS A RESERVED NAME; USE Ctrl-W");
+    assert(hsd.writes == 0);
+    /* not enough free space for the whole replacement */
+    reset("f16full3");
+    lib_begin(1); lib_make("/S.TXT", "s\n", 2); assert(fl_get_geometry(&hgeo) == 0); lib_end();
+    open_cmd("/S.TXT");
+    for (i = 0; i < 4U * (uint32_t)hgeo.sectors_per_cluster * 512U; ++i) {
+        push(i % 60 == 59 ? ENTER : 'w');
+        if (i % 32 == 31) push(GAP);
+    }
+    push(GAP); push(CTRL_S); push(GAP); push(GAP); push(CTRL_Q);
+    run();
+    find25(0, "NOT SAVED: NOT ENOUGH FREE SPACE; NOTHING WRITTEN");
+    assert(hsd.writes == 0 && RR->reason == FR_NOSPACE);
+    /* FAT16 fixed root full: KILOSAVE.TMP cannot be created; refused before any write */
+    reset("f16rootfull");
+    open_edit_save("/R000000.TXT", "r");
+    push(CTRL_Q);
+    run();
+    find25(0, "NOT SAVED: DIRECTORY FULL; NOTHING WRITTEN");
+    assert(hsd.writes == 0 && RR->status == FREP_TMP_FAILED && RR->tmp.status == FSAVE_REFUSED &&
+           RR->tmp.reason == FR_DIRFULL && !fsave_writes_blocked());
+    /* already latched: a failed Save As blocks the later Ctrl-S of an opened file */
+    reset("f32x");
+    type("t"); push(GAP); push(CTRL_W); push(GAP); push(CTRL_U); type("/W.TXT"); push(ENTER); push(GAP); push(GAP);
+    open_cmd("/N.TXT");
+    type("y"); push(GAP);
+    {
+        /* Ctrl-O on a dirty document asks first: answer y inside open_cmd's flow */
+    }
+    push(CTRL_S); push(GAP); push(GAP); push(CTRL_Q);
+    hsd.fail_write_at = 1;
+    run();
+    find25(0, "SAVE FAILED: WRITE ERROR AT LBA ");
+    assert(hsd.writes == 1 && fsave_writes_blocked());
+    /* direct calls: no baseline, loose name, reserved name, path overflow */
+    {
+        static char store[64], longp[300];
+        struct editor ed;
+        struct doc_disk b;
+        static struct fsave_replace_report r;
+        reset("f32x");
+        assert(editor_init(&ed, store, sizeof(store)) == 0 && editor_load(&ed, "abc", 3) == 0);
+        memset(&b, 0, sizeof(b));
+        assert(fsave_replace(&ed, "/N.TXT", DOC_EOL_LF, &b, NULL, NULL, NULL, NULL, &r) == FREP_REFUSED && r.reason == FR_NOBASE);
+        assert(fsave_replace(&ed, "/N.TXT", DOC_EOL_LF, NULL, NULL, NULL, NULL, NULL, &r) == FREP_REFUSED && r.reason == FR_NOBASE);
+        b.valid = 1; b.legacy = 1;
+        assert(fsave_replace(&ed, "/N.TXT", DOC_EOL_LF, &b, NULL, NULL, NULL, NULL, &r) == FREP_REFUSED && r.reason == FR_LEGACY);
+        b.legacy = 0;
+        assert(fsave_replace(&ed, "/D/kilosave.tmp", DOC_EOL_LF, &b, NULL, NULL, NULL, NULL, &r) == FREP_REFUSED && r.reason == FR_TMPNAME);
+        memcpy(b.sfn, "KILOSAVETMP", 11);
+        assert(fsave_replace(&ed, "/OTHER.TXT", DOC_EOL_LF, &b, NULL, NULL, NULL, NULL, &r) == FREP_REFUSED && r.reason == FR_TMPNAME);
+        memcpy(b.sfn, "N       TXT", 11);
+        longp[0] = '/';
+        memset(longp + 1, 'd', 245);
+        memcpy(longp + 246, "/A.TXT", 7);
+        assert(strlen(longp) == 252);
+        assert(fsave_replace(&ed, longp, DOC_EOL_LF, &b, NULL, NULL, NULL, NULL, &r) == FREP_REFUSED && r.reason == FR_TMPPATH);
+        assert(hsd.writes == 0 && hsd.inits == 0);
+    }
+    printf("PASS 3D-REFUSALS: missing, length, CRC-only, start cluster, read-only, hidden, TMP exists (exact/alias), reserved name, no space, FAT16 root full, latched, no baseline, loose name, path overflow: zero writes\n");
+}
+
+struct fcase {
+    const char *name;
+    uint32_t fail_write, drop_write, l3_corrupt, fail_init, mutate_init;   /* write numbers relative: see below */
+    int rel;                /* 1 = write numbers are T + n */
+    int incomplete;         /* arm the read failure of W2's sector after W1 */
+    enum fsave_rstatus status;
+    const char *msg;
+    int latched, dirty, tmp_left, original_kept;
+    int writes;             /* expected total writes (relative to T when rel), -1 = not checked */
+};
+
+static void test_replace_faults(void) {
+    uint32_t T, R, lba_w1, lba_w2;
+    static const struct fcase cases[] = {
+        { "tmp_write_fw", 1, 0, 0, 0, 0, 0, 0, FREP_TMP_FAILED,
+          "NOT SAVED: KILOSAVE.TMP WRITE FAILED; WRITES BLOCKED; CHECK ON A PC", 1, 1, -1, 1, 1 },
+        { "tmp_write_l3", 0, 0, 1, 0, 0, 0, 0, FREP_TMP_FAILED,
+          "NOT SAVED: KILOSAVE.TMP WRITE FAILED; WRITES BLOCKED; CHECK ON A PC", 1, 1, -1, 1, 1 },
+        { "tmp_preflight_init", 0, 0, 0, 3, 0, 0, 0, FREP_TMP_FAILED,
+          "NOT SAVED: SD INIT FAILED; NOTHING WRITTEN", 0, 1, 0, 1, 0 },
+        { "tmp_verify_init", 0, 0, 0, 5, 0, 0, 0, FREP_TMP_FAILED,
+          "NOT SAVED: KILOSAVE.TMP WRITE FAILED; WRITES BLOCKED; CHECK ON A PC", 1, 1, 1, 1, -1 },
+        { "exchange_init", 0, 0, 0, 6, 0, 1, 0, FREP_NOT_EXCHANGED,
+          "NOT SAVED: ORIGINAL NOT REPLACED; KILOSAVE.TMP LEFT; CHECK ON A PC", 0, 1, 1, 1, 0 },
+        { "revalidation", 0, 0, 0, 0, 6, 1, 0, FREP_NOT_EXCHANGED,
+          "NOT SAVED: ORIGINAL NOT REPLACED; KILOSAVE.TMP LEFT; CHECK ON A PC", 0, 1, 1, -1, 0 },
+        { "w1_fw", 1, 0, 0, 0, 0, 1, 0, FREP_UNCERTAIN_W1,
+          "SAVE UNCERTAIN (STEP 1); WRITES BLOCKED; CHECK THE CARD ON A PC", 1, 1, 1, 1, 1 },
+        { "w1_dropped", 0, 1, 0, 0, 0, 1, 0, FREP_UNCERTAIN_W1,
+          "SAVE UNCERTAIN (STEP 1); WRITES BLOCKED; CHECK THE CARD ON A PC", 1, 1, 1, 1, 1 },
+        { "incomplete", 0, 0, 0, 0, 0, 1, 1, FREP_INCOMPLETE,
+          "SAVE INCOMPLETE: CARD INCONSISTENT; WRITES BLOCKED; CHECK ON A PC", 1, 1, 1, 1, 1 },
+        { "w2_fw", 2, 0, 0, 0, 0, 1, 0, FREP_UNCERTAIN_W2,
+          "SAVE UNCERTAIN (STEP 2); WRITES BLOCKED; CHECK THE CARD ON A PC", 1, 1, 1, 1, 2 },
+        { "w2_dropped", 0, 2, 0, 0, 0, 1, 0, FREP_UNCERTAIN_W2,
+          "SAVE UNCERTAIN (STEP 2); WRITES BLOCKED; CHECK THE CARD ON A PC", 1, 1, 1, 1, 2 },
+        { "final_verify_init", 0, 0, 0, 7, 0, 1, 0, FREP_VERIFY_FAILED,
+          "SAVE NOT VERIFIED; WRITES BLOCKED; DELETE NOTHING; CHECK CARD ON PC", 1, 1, 1, 0, 2 },
+        { "cleanup_init", 0, 0, 0, 8, 0, 1, 0, FREP_OK_CLEANUP,
+          "SAVED AND VERIFIED; CLEANUP FAILED; WRITES BLOCKED; CHECK CARD ON PC", 1, 0, 1, 0, 2 },
+        { "cleanup_fw", 3, 0, 0, 0, 0, 1, 0, FREP_OK_CLEANUP,
+          "SAVED AND VERIFIED; CLEANUP FAILED; WRITES BLOCKED; CHECK CARD ON PC", 1, 0, 1, 0, 3 },
+        { "post_verify_init", 0, 0, 0, 9, 0, 1, 0, FREP_FINAL_UNCERTAIN,
+          "SAVE STATE UNCERTAIN AFTER CLEANUP; WRITES BLOCKED; CHECK ON A PC", 1, 1, 0, 0, 1000 },
+    };
+    unsigned i;
+    /* clean reference run */
+    fault_script(NULL);
+    run();
+    assert(RR->status == FREP_OK && hsd.inits == 9);
+    T = RR->tmp.w.attempted;
+    R = RR->c.w.attempted;
+    assert(T + 2U + R == hsd.writes && T + 2U <= HOSTSD_LOG);
+    lba_w1 = hsd.write_log[T];
+    lba_w2 = hsd.write_log[T + 1U];
+    assert(lba_w1 != lba_w2);                         /* TMP and N.TXT in different sectors */
+    for (i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        const struct fcase *k = &cases[i];
+        char nm[64];
+        fault_script(k->latched ? "retry" : NULL);      /* a retry after an unlatched failure would save */
+        if (k->fail_write) hsd.fail_write_at = k->rel ? T + k->fail_write : k->fail_write;
+        if (k->drop_write) hsd.drop_write_at = T + k->drop_write;
+        if (k->l3_corrupt) hsd.l3_corrupt_at = k->l3_corrupt;
+        if (k->incomplete) { hsd.arm_rf_at = T + 1U; hsd.arm_rf_lba = lba_w2; }
+        if (k->fail_init || k->mutate_init) arm(k->fail_init, k->mutate_init, k->mutate_init ? m_size : NULL);
+        run();
+        hsd.on_init = NULL;
+        if (RR->status != k->status) {
+            fprintf(stderr, "%s: status %d (x_outcome %d), want %d\n", k->name, RR->status, RR->x_outcome, k->status);
+            abort();
+        }
+        find25(0, k->msg);
+        assert(fsave_writes_blocked() == k->latched);
+        assert((docid_get()->origin == DOC_SAVED) == !k->dirty);
+        if (k->latched) {
+            unsigned int f = find25(0, k->msg);
+            f = find25(f + 1, "WRITES BLOCKED AFTER A CARD ERROR; CHECK THE CARD ON A PC");   /* Ctrl-S */
+            find25(f + 1, "WRITES BLOCKED AFTER A CARD ERROR; CHECK THE CARD ON A PC");       /* Ctrl-W */
+        }
+        if (k->writes == 1000) assert(hsd.writes == T + 2U + R);
+        else if (k->writes >= 0) assert(hsd.writes == (k->rel ? T : 0U) + (uint32_t)k->writes);
+        hsd.fail_read_lba = 0xFFFFFFFFUL;
+        if (k->original_kept == 1 && k->status != FREP_UNCERTAIN_W2) expect_original();
+        if (k->tmp_left >= 0) assert(tmp_exists() == k->tmp_left);
+        if (k->status == FREP_INCOMPLETE || k->status == FREP_UNCERTAIN_W2 || k->status == FREP_OK_CLEANUP ||
+            k->status == FREP_UNCERTAIN_W1) {
+            snprintf(nm, sizeof(nm), "build/out/r_fault_%s.img", k->name);
+            hostsd_save(nm);
+        }
+    }
+    printf("PASS 3D-FAULTS: TMP write/L3/init/verify, exchange init, revalidation, W1 FW/dropped, incomplete, W2 FW/dropped, final verify, cleanup init/FW, post-cleanup verify: outcomes, latch, retries blocked, write counts\n");
+}
+
 int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
     assert(system("mkdir -p build/out") == 0);
@@ -633,6 +1296,10 @@ int main(void) {
     test_blocked_and_partial();
     test_long_paths();
     test_cleanup_failure();
+    test_disk_identity();
+    test_replace_success();
+    test_replace_refusals();
+    test_replace_faults();
 #ifndef KILO_TEST_I3_ONLY
     test_overrun();
     test_transport_failure();

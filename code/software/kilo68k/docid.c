@@ -22,8 +22,19 @@ static void set_name(const char *path) {
     doc.name[i] = '\0';
 }
 
+static void set_disk(const struct doc_disk *disk) {
+    if (disk && disk->valid) doc.disk = *disk;
+    else {
+        unsigned int i;
+        doc.disk.valid = doc.disk.attr = doc.disk.legacy = 0;
+        for (i = 0; i < 11U; ++i) doc.disk.sfn[i] = 0;
+        doc.disk.size = doc.disk.crc32 = doc.disk.start_cluster = 0;
+    }
+}
+
 void docid_reset(struct editor *e) {
     doc.name[0] = '\0';
+    set_disk(NULL);
     doc.eol = DOC_EOL_LF;
     doc.origin = DOC_NEW;
     row_state.writes_blocked = 0;
@@ -39,20 +50,39 @@ enum doc_eol docid_classify(uint32_t lf, uint32_t crlf, uint32_t cr) {
     return lf ? DOC_EOL_LF : crlf ? DOC_EOL_CRLF : DOC_EOL_CR;
 }
 
-void docid_commit_open(struct editor *e, const char *path, enum doc_eol eol) {
+void docid_commit_open(struct editor *e, const char *path, enum doc_eol eol,
+                       const struct doc_disk *disk) {
     set_name(path);
+    set_disk(disk);
     doc.eol = eol;
     doc.origin = DOC_OPENED;
     publish(e);
 }
 
-void docid_commit_save(struct editor *e, const char *path, enum doc_eol eol_used) {
+void docid_commit_save(struct editor *e, const char *path, enum doc_eol eol_used,
+                       const struct doc_disk *disk) {
     set_name(path);
+    set_disk(disk);
     /* NONE stays NONE only when no line ending was written. */
     doc.eol = (editor_lf_count(e) == 0 && doc.eol == DOC_EOL_NONE) ? DOC_EOL_NONE : eol_used;
     doc.origin = DOC_SAVED;
     editor_mark_clean(e);
     publish(e);
+}
+
+enum doc_disk_match docid_disk_compare(const struct doc_disk *base, const struct doc_disk *now,
+                                       int check_crc) {
+    unsigned int i;
+    if (!base || !base->valid) return DOC_DISK_NO_BASELINE;
+    if (!now || !now->valid) return DOC_DISK_UNAVAILABLE;
+    if (now->size != base->size) return DOC_DISK_SIZE_CHANGED;
+    if (now->start_cluster != base->start_cluster || now->legacy != base->legacy ||
+        ((now->attr ^ base->attr) & DOC_DISK_ATTR_MASK) != 0)
+        return DOC_DISK_META_CHANGED;
+    for (i = 0; i < 11U; ++i)
+        if (now->sfn[i] != base->sfn[i]) return DOC_DISK_META_CHANGED;
+    if (check_crc && now->crc32 != base->crc32) return DOC_DISK_CRC_CHANGED;
+    return DOC_DISK_MATCH;
 }
 
 int docid_saved_and_clean(const struct editor *e) {

@@ -86,6 +86,7 @@ static int keeps_mount(enum fio_error error) {
 }
 
 static void clear_result(struct fio_result *r) {
+    unsigned int n;
     r->error = FIO_OK;
     r->raw_size = r->raw_read = r->doc_size = 0;
     r->raw_crc32 = r->doc_crc32 = 0;
@@ -94,6 +95,9 @@ static void clear_result(struct fio_result *r) {
     r->padded_name = 0;
     r->lf_count = r->crlf_count = r->cr_count = 0;
     r->eol = DOC_EOL_NONE;
+    r->start_cluster = 0;
+    r->attr = 0;
+    for (n = 0; n < 11U; ++n) r->sfn[n] = 0;
 }
 
 static enum fio_error fail(struct fio_result *r, enum fio_error error) {
@@ -122,6 +126,7 @@ static uint32_t copy_path(const char *path) {
 static void *open_file(struct fio_result *r, enum fio_error *error) {
     struct fl_lookup_result lk;
     void *file;
+    unsigned int n;
     if (fl_lookup(path_buffer, FL_LOOKUP_LEGACY_READ, &lk) != 0) {
         switch (fl_last_error()) {
         case FL_ERR_AMBIGUOUS: *error = FIO_ERR_AMBIGUOUS; break;
@@ -136,9 +141,23 @@ static void *open_file(struct fio_result *r, enum fio_error *error) {
     if (lk.kind == FL_LOOKUP_DIR) { *error = FIO_ERR_IS_DIRECTORY; return NULL; }
     if (lk.kind != FL_LOOKUP_FILE) { *error = FIO_ERR_NOT_FOUND; return NULL; }
     r->padded_name = (uint8_t)(lk.legacy_match || lk.legacy_parent);
+    r->start_cluster = lk.start_cluster;
+    r->attr = lk.attr;
+    for (n = 0; n < 11U; ++n) r->sfn[n] = lk.sfn[n];
     file = fl_fopen(path_buffer, "r");
     if (!file) *error = FIO_ERR_NOT_FOUND;
     return file;
+}
+
+void fio_disk_identity(const struct fio_result *r, struct doc_disk *d) {
+    unsigned int i;
+    d->valid = (uint8_t)(r && r->error == FIO_OK && r->raw_read == r->raw_size);
+    d->attr = d->valid ? r->attr : 0;
+    d->legacy = d->valid ? r->padded_name : 0;
+    for (i = 0; i < 11U; ++i) d->sfn[i] = d->valid ? r->sfn[i] : 0;
+    d->size = d->valid ? r->raw_size : 0;
+    d->crc32 = d->valid ? r->raw_crc32 : 0;
+    d->start_cluster = d->valid ? r->start_cluster : 0;
 }
 
 enum fio_error fio_read_document(const char *path, char *buffer, uint32_t capacity,

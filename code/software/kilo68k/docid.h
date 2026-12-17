@@ -24,10 +24,44 @@ enum doc_origin {
     DOC_SAVED = EDITOR_ORIGIN_SAVED
 };
 
+/* Stage 3C: verified baseline of the on-disk file behind the document, taken
+ * from the raw bytes actually read (Open) or read back (Save As) and the
+ * directory entry found by fl_lookup. It describes the FILE, not the RAM
+ * document (the normalised document has its own CRC); editing never changes
+ * it. The CRC detects accidental change only (not authenticity), and nothing
+ * here identifies a particular card. */
+struct doc_disk {
+    uint8_t valid;          /* 0 = no baseline (new or unnamed document) */
+    uint8_t attr;           /* directory-entry attributes as found */
+    uint8_t legacy;         /* matched only through the read-only padded-name rule */
+    uint8_t sfn[11];        /* the 11-byte short entry name (unique in its directory) */
+    uint32_t size;          /* raw byte length (= directory size) */
+    uint32_t crc32;         /* CRC-32 of the raw bytes (zlib-compatible) */
+    uint32_t start_cluster; /* first data cluster; 0 for an empty file */
+};
+/* Attribute bits that are compared: READ_ONLY, HIDDEN, SYSTEM, VOLUME_ID,
+ * DIRECTORY (ARCHIVE is ignored: other systems set and clear it freely). */
+#define DOC_DISK_ATTR_MASK 0x1FU
+enum doc_disk_match {
+    DOC_DISK_MATCH = 0,
+    DOC_DISK_NO_BASELINE,   /* the document has no verified baseline */
+    DOC_DISK_UNAVAILABLE,   /* the current file is missing or could not be read */
+    DOC_DISK_SIZE_CHANGED,
+    DOC_DISK_META_CHANGED,  /* start cluster, short name, compared attributes, legacy */
+    DOC_DISK_CRC_CHANGED
+};
+/* Compare a baseline with a description of the file now (now == NULL or
+ * !now->valid: unavailable). Checks in this order: baseline, availability,
+ * size, metadata, then the CRC only if check_crc (a metadata-only "now"
+ * from fl_lookup has no CRC). No I/O. */
+enum doc_disk_match docid_disk_compare(const struct doc_disk *base, const struct doc_disk *now,
+                                       int check_crc);
+
 struct docid {
     char name[DOC_NAME_MAX + 1U];   /* "" = unnamed */
     enum doc_eol eol;               /* format of the current document */
     enum doc_origin origin;         /* how the last clean state was established */
+    struct doc_disk disk;           /* Stage 3C: on-disk baseline (valid only when named) */
 };
 
 /* Startup or new session: unnamed, LF, NEW; attaches the row-25 state to e. */
@@ -35,12 +69,17 @@ void docid_reset(struct editor *e);
 const struct docid *docid_get(void);
 /* NONE (no line ending), one uniform kind, or MIXED (two or more kinds). */
 enum doc_eol docid_classify(uint32_t lf, uint32_t crlf, uint32_t cr);
-/* Open success: name = path, eol as classified, origin OPENED. */
-void docid_commit_open(struct editor *e, const char *path, enum doc_eol eol);
+/* Open success: name = path, eol as classified, origin OPENED; disk = the
+ * baseline of the file read (NULL = no baseline). */
+void docid_commit_open(struct editor *e, const char *path, enum doc_eol eol,
+                       const struct doc_disk *disk);
 /* Verified Save As (commit point C): name = path, eol = the format written
  * (NONE stays NONE only when the document holds no LF), origin SAVED, and the
- * editor's dirty flag is cleared. eol_used must be LF, CRLF or CR. */
-void docid_commit_save(struct editor *e, const char *path, enum doc_eol eol_used);
+ * editor's dirty flag is cleared. eol_used must be LF, CRLF or CR. disk = the
+ * baseline of the verified file (NULL = no baseline). Stage 3D replacement
+ * commits through the same call. */
+void docid_commit_save(struct editor *e, const char *path, enum doc_eol eol_used,
+                       const struct doc_disk *disk);
 /* 1 if the text equals the last verified save (origin SAVED and clean). */
 int docid_saved_and_clean(const struct editor *e);
 /* Row-25 indicator for the session write-blocked latch. */

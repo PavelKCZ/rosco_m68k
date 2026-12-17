@@ -22,6 +22,11 @@ void fl_shutdown(void) {}
 int fl_last_error(void) { return 0; }
 int fl_last_rollback_error(void) { return 0; }
 int fl_get_geometry(struct fl_geometry *g) { (void)g; return -1; }
+/* Stage 3D: replacement entry points (not reached by the unit cases) */
+int fl_exchange(const char *a, const char *b, int *o) { (void)a; (void)b; *o = 0; return -1; }
+int fl_exchange_check(const char *a, const char *b) { (void)a; (void)b; return -1; }
+int fl_free_clusters_at_least(uint32 need) { (void)need; return -1; }
+int fl_remove(const char *p) { (void)p; return -1; }
 int fl_lookup(const char *p, int pol, struct fl_lookup_result *o) { (void)p; (void)pol; (void)o; return -1; }
 void *fl_fopen(const char *p, const char *m) { (void)p; (void)m; return NULL; }
 void *fl_fcreate(const char *p) { (void)p; return NULL; }

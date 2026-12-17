@@ -91,7 +91,11 @@ int open_command(struct editor *e) {
         prompt_show(e);
         return 0;
     }
-    docid_commit_open(e, path, result.eol);
+    {
+        struct doc_disk disk;
+        fio_disk_identity(&result, &disk);              /* Stage 3C baseline */
+        docid_commit_open(e, path, result.eol, &disk);
+    }
     prompt_line_reset();
     prompt_line_add("OPENED ");
     prompt_line_decimal(result.doc_size);

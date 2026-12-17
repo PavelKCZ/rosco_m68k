@@ -36,7 +36,16 @@ enum fsave_reason {
     FR_NONE = 0, FR_BLOCKED, FR_BADPATH, FR_BADNAME, FR_TOOLONG, FR_NAMEUNSUP,
     FR_RESERVED, FR_NOSD, FR_SDINIT, FR_MOUNT, FR_GEOM, FR_CHANGED, FR_EXISTS,
     FR_ISDIR, FR_NOPARENT, FR_NOTDIR, FR_AMBIG, FR_PROBE, FR_DIRFULL, FR_NOSPACE,
-    FR_INTERNAL, FR_LIB, FR_VERIFY, FR_SERVICE, FR_CLEANUP
+    FR_INTERNAL, FR_LIB, FR_VERIFY, FR_SERVICE, FR_CLEANUP,
+    /* Stage 3D replacement refusals */
+    FR_NOBASE,      /* no verified on-disk baseline */
+    FR_LEGACY,      /* opened through the read-only padded-name rule */
+    FR_TMPNAME,     /* the document itself is KILOSAVE.TMP */
+    FR_TMPPATH,     /* the KILOSAVE.TMP path would exceed FIO_PATH_MAX */
+    FR_MISSING,     /* the original no longer exists */
+    FR_FILECHANGED, /* size, metadata or raw CRC differ from the baseline */
+    FR_ATTR,        /* READ_ONLY, HIDDEN or SYSTEM (or not a regular file) */
+    FR_TMPEXISTS    /* KILOSAVE.TMP (or an alias of it) exists in the folder */
 };
 
 enum fsave_stage {
@@ -52,7 +61,8 @@ enum fsave_gate_cause {
 /* Verification failure points (S1-R2-R1 A7). */
 enum fsave_vfail {
     V_NONE = 0, V_MOUNT, V_MEDIA, V_LOOKUP, V_ID, V_SIZE, V_OPEN, V_READ, V_DATA,
-    V_EOF_EARLY, V_EOF, V_INTERNAL, V_CLOSE, V_SHUTDOWN
+    V_EOF_EARLY, V_EOF, V_INTERNAL, V_CLOSE, V_SHUTDOWN,
+    V_OTHER         /* Stage 3D: the second entry checked with it is not as expected */
 };
 enum fsave_vmode { VM_FULL = 0, VM_PREFIX };
 
@@ -100,6 +110,9 @@ struct fsave_report {
     uint8_t sfn[11];
     uint8_t service_failed;     /* the RX service reported a transport error */
     uint32_t crc32;             /* diagnostic: CRC-32 of the verified bytes */
+    /* Stage 3C: entry metadata seen by the L2 verification lookup */
+    uint32_t v_start_cluster;
+    uint8_t v_attr;
 };
 
 /* Progress: verifying 0 = writing, 1 = verifying; bytes done / total. */
@@ -119,6 +132,53 @@ enum fsave_status fsave_save_as(const struct editor *e, const char *path, enum d
                                 fsave_progress_fn progress, void *progress_context,
                                 struct fsave_report *report);
 
+/* Stage 3C: the on-disk baseline of a verified save (FSAVE_OK with a full
+ * L2 verification): size, CRC of the bytes read back, short name, start
+ * cluster and attributes of the entry; invalid otherwise. */
+void fsave_disk_identity(const struct fsave_report *r, struct doc_disk *d);
+/* ---- Stage 3D: verified replacement of an existing file (strategy E2) ---- */
+#define FSAVE_TMP_NAME "KILOSAVE.TMP"
+enum fsave_rstatus {
+    FREP_OK = 0,          /* exchanged, verified, KILOSAVE.TMP removed, verified again */
+    FREP_OK_CLEANUP,      /* exchanged and verified; removal failed or was skipped; latched */
+    FREP_REFUSED,         /* preflight refusal: no write callback ran */
+    FREP_TMP_FAILED,      /* KILOSAVE.TMP not written/verified (see tmp); original untouched */
+    FREP_NOT_EXCHANGED,   /* TMP verified, exchange refused or not attempted: original untouched */
+    FREP_INCOMPLETE,      /* W1 confirmed, W2 not attempted (cross-link); latched */
+    FREP_UNCERTAIN_W1,    /* latched */
+    FREP_UNCERTAIN_W2,    /* latched */
+    FREP_VERIFY_FAILED,   /* exchanged, the final verification failed; latched */
+    FREP_FINAL_UNCERTAIN  /* after the removal step the final file could not be verified; latched */
+};
+struct fsave_replace_report {
+    enum fsave_rstatus status;
+    enum fsave_reason reason;   /* refusal / NOT_EXCHANGED cause */
+    int x_outcome;              /* fl_exchange outcome, -1 = not called */
+    int x_err;                  /* fl_last_error of the exchange (or of its check) */
+    int rm_err;                 /* fl_remove error; FL_OK when removed */
+    uint8_t removed;            /* KILOSAVE.TMP was removed */
+    uint8_t service_failed;     /* any phase saw a transport failure */
+    uint32_t orig_crc;          /* raw CRC of the original read in the preflight */
+    struct fsave_report pre;    /* read-only preflight */
+    struct fsave_report tmp;    /* KILOSAVE.TMP written by the Save As pipeline */
+    struct fsave_report x;      /* exchange phase (write callback counters) */
+    struct fsave_report c;      /* removal phase (write callback counters) */
+    struct fsave_report v;      /* verification after the exchange */
+    struct fsave_report v2;     /* verification after the removal step */
+    struct doc_disk final;      /* identity to commit: valid only for FREP_OK / FREP_OK_CLEANUP */
+};
+/* Replace the existing file path (the document's name) with the document,
+ * strategy E2: preflight (baseline metadata and raw CRC re-read, KILOSAVE.TMP
+ * absent, free space), KILOSAVE.TMP through fsave_save_as, revalidation,
+ * fl_exchange, full verification, fl_remove of KILOSAVE.TMP (now the old
+ * text), full verification again. base is the document's baseline. Every
+ * incomplete or uncertain outcome sets the session write latch. Not atomic,
+ * not power-loss safe. */
+enum fsave_rstatus fsave_replace(const struct editor *e, const char *path, enum doc_eol eol_used,
+                                 const struct doc_disk *base,
+                                 fio_service_fn service, void *service_context,
+                                 fsave_progress_fn progress, void *progress_context,
+                                 struct fsave_replace_report *report);
 /* ---- pure helpers, exported for the host unit tests ---- */
 struct fsave_raw {
     uint32_t card;              /* SD_get_size sectors */

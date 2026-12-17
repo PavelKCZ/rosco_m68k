@@ -13,6 +13,8 @@
 #define MIXED_TEXT "Mixed line endings will be saved as LF only. Continue? (y/n) "
 
 static struct fsave_report report;
+static struct fsave_replace_report rreport;     /* Stage 3D */
+static char doc_path[FIO_PATH_MAX + 1U];
 static char progress_text[EDITOR_MESSAGE_MAX + 1U];
 
 static int message(struct editor *e, const char *text) {
@@ -235,7 +237,11 @@ int save_as_command(struct editor *e) {
     }
     status = fsave_save_as(e, path, eol, terminal_service_discard, NULL,
                            progress, e, &report);                               /* S6-S15 */
-    if (status == FSAVE_OK) docid_commit_save(e, path, eol);                    /* C */
+    if (status == FSAVE_OK) {                                                   /* C */
+        struct doc_disk disk;
+        fsave_disk_identity(&report, &disk);    /* Stage 3C: verified baseline */
+        docid_commit_save(e, path, eol, &disk);
+    }
     docid_set_writes_blocked(fsave_writes_blocked());
     fio_unmount();                                                              /* no cached mount */
     if (report.service_failed) return -1;     /* A8.3: fatal exit; text per the committed state */
@@ -248,9 +254,122 @@ int save_as_command(struct editor *e) {
     return 0;
 }
 
+/* Stage 3D: row-25 text of a replacement (at most 79 characters). */
+static void replace_message(const struct fsave_replace_report *r, enum doc_eol eol) {
+    prompt_line_reset();
+    switch (r->status) {
+    case FREP_OK:
+        prompt_line_add("SAVED AND VERIFIED ");
+        prompt_line_decimal(r->final.size);
+        prompt_line_add(" B ");
+        prompt_line_add(docid_eol_text(eol));
+        prompt_line_add(" CRC=");
+        prompt_line_hex(r->final.crc32, 8U);
+        return;
+    case FREP_OK_CLEANUP:
+        prompt_line_add("SAVED AND VERIFIED; CLEANUP FAILED; WRITES BLOCKED; CHECK CARD ON PC");
+        return;
+    case FREP_TMP_FAILED:
+        if (r->tmp.status == FSAVE_REFUSED) break;       /* nothing written: refusal text */
+        if (r->tmp.status == FSAVE_FAILED_CLEAN_PARTIAL) {
+            prompt_line_add("NOT SAVED: DISK FULL; ORIGINAL NOT REPLACED; KILOSAVE.TMP LEFT");
+            return;
+        }
+        prompt_line_add("NOT SAVED: KILOSAVE.TMP WRITE FAILED; WRITES BLOCKED; CHECK ON A PC");
+        return;
+    case FREP_NOT_EXCHANGED:
+        /* no exchange write reached the firmware; ownership of KILOSAVE.TMP is
+         * not re-established here, so no deletion advice (Stage 3E review) */
+        prompt_line_add(fsave_writes_blocked() ?
+                        "NOT SAVED: ORIGINAL NOT REPLACED; WRITES BLOCKED; CHECK ON A PC" :
+                        "NOT SAVED: ORIGINAL NOT REPLACED; KILOSAVE.TMP LEFT; CHECK ON A PC");
+        return;
+    case FREP_INCOMPLETE:
+        prompt_line_add("SAVE INCOMPLETE: CARD INCONSISTENT; WRITES BLOCKED; CHECK ON A PC");
+        return;
+    case FREP_UNCERTAIN_W1:
+    case FREP_UNCERTAIN_W2:
+        prompt_line_add(r->status == FREP_UNCERTAIN_W1 ? "SAVE UNCERTAIN (STEP 1)" : "SAVE UNCERTAIN (STEP 2)");
+        prompt_line_add("; WRITES BLOCKED; CHECK THE CARD ON A PC");
+        return;
+    case FREP_VERIFY_FAILED:
+        prompt_line_add("SAVE NOT VERIFIED; WRITES BLOCKED; DELETE NOTHING; CHECK CARD ON PC");
+        return;
+    case FREP_FINAL_UNCERTAIN:
+        prompt_line_add("SAVE STATE UNCERTAIN AFTER CLEANUP; WRITES BLOCKED; CHECK ON A PC");
+        return;
+    default:
+        break;
+    }
+    /* refusals: nothing was written */
+    switch (r->reason) {
+    case FR_NOBASE: prompt_line_add("NOT SAVED: NO VERIFIED FILE IDENTITY; USE Ctrl-W"); return;
+    case FR_LEGACY: prompt_line_add("NOT SAVED: NAME MATCHED ONLY LOOSELY; USE Ctrl-W"); return;
+    case FR_TMPNAME: prompt_line_add("NOT SAVED: KILOSAVE.TMP IS A RESERVED NAME; USE Ctrl-W"); return;
+    case FR_TMPPATH: prompt_line_add("NOT SAVED: PATH TOO LONG FOR KILOSAVE.TMP; USE Ctrl-W"); return;
+    case FR_MISSING: prompt_line_add("NOT SAVED: FILE NO LONGER ON CARD; USE Ctrl-W"); return;
+    case FR_FILECHANGED: prompt_line_add("NOT SAVED: FILE CHANGED ON CARD; USE Ctrl-W"); return;
+    case FR_ATTR: prompt_line_add("NOT SAVED: FILE IS READ-ONLY, HIDDEN OR SYSTEM; USE Ctrl-W"); return;
+    case FR_TMPEXISTS: prompt_line_add("NOT SAVED: KILOSAVE.TMP EXISTS IN THAT FOLDER"); return;
+    case FR_NOSPACE: prompt_line_add("NOT SAVED: NOT ENOUGH FREE SPACE; NOTHING WRITTEN"); return;
+    default: {
+        /* the shared Save As refusal texts (no write callback ran) */
+        struct fsave_report t = r->status == FREP_TMP_FAILED ? r->tmp : r->pre;
+        t.status = FSAVE_REFUSED;
+        if (r->status != FREP_TMP_FAILED) t.reason = r->reason;
+        result_message(&t, doc_path, eol);
+        return;
+    }
+    }
+}
+
+/* Stage 3D: Ctrl-S on a named, modified document: verified replacement. */
+static int replace_command(struct editor *e) {
+    enum doc_eol eol;
+    enum fsave_rstatus status;
+    unsigned int i;
+    int decision;
+
+    for (i = 0; docid_get()->name[i]; ++i) doc_path[i] = docid_get()->name[i];
+    doc_path[i] = '\0';
+    eol = docid_get()->eol;
+    if (eol == DOC_EOL_MIXED) {
+        decision = prompt_confirm(e, MIXED_TEXT);
+        if (decision < 0) return -1;
+        if (decision == PR_QUIT) return 1;
+        if (decision == PR_OVERRUN) return message(e, "SAVE CANCELLED: INPUT OVERRUN, KEYS LOST");
+        if (decision == PR_CANCEL) return message(e, "SAVE CANCELLED");
+        eol = DOC_EOL_LF;
+    }
+    eol = docid_save_format(eol);
+    with_tail("SAVING ", doc_path, " - DO NOT REMOVE THE CARD");
+    prompt_show(e);
+    if (editor_render(e) < 0) return -1;
+    if (terminal_overrun_pending()) {
+        terminal_overrun_ack();
+        return message(e, "SAVE CANCELLED: INPUT OVERRUN, KEYS LOST");
+    }
+    status = fsave_replace(e, doc_path, eol, &docid_get()->disk, terminal_service_discard, NULL,
+                           progress, e, &rreport);
+    if (status == FREP_OK || status == FREP_OK_CLEANUP)
+        docid_commit_save(e, doc_path, eol, &rreport.final);           /* verified final file */
+    docid_set_writes_blocked(fsave_writes_blocked());
+    fio_unmount();
+    if (rreport.service_failed) return -1;
+    if (terminal_discard_input() < 0) return -1;
+    if (terminal_overrun_pending()) terminal_overrun_ack();
+    replace_message(&rreport, eol);
+    prompt_show(e);
+    return 0;
+}
+
+#ifdef KILO_FSAVE_TEST_HOOKS
+const struct fsave_replace_report *save_test_replace_report(void) { return &rreport; }
+#endif
+
 int save_command(struct editor *e) {
     if (fsave_writes_blocked()) return message(e, BLOCKED_TEXT);
     if (!docid_get()->name[0]) return save_as_command(e);
     if (!e->dirty) return message(e, "NO CHANGES TO SAVE");
-    return message(e, "OVERWRITE NOT SUPPORTED YET; USE Ctrl-W TO SAVE AS A NEW FILE");
+    return replace_command(e);
 }

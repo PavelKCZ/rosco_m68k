@@ -61,7 +61,15 @@ struct fio_result {
     /* FIO-SAVE I1: raw line endings (valid on success) and their class. */
     uint32_t lf_count, crlf_count, cr_count;
     enum doc_eol eol;
+    /* Stage 3C: the directory entry found by fl_lookup (valid on success). */
+    uint32_t start_cluster;
+    uint8_t attr;
+    uint8_t sfn[11];
 };
+
+/* Stage 3C: the on-disk baseline of a successful read (raw size, raw CRC,
+ * entry metadata); invalid unless r->error == FIO_OK. */
+void fio_disk_identity(const struct fio_result *r, struct doc_disk *d);
 
 /* CRC-32 (IEEE 802.3, reflected, as zlib crc32): start with crc = 0 and
  * feed the data in any number of pieces. */

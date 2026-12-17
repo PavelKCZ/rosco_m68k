@@ -20,6 +20,7 @@ struct hostsd {
     uint32_t l3_corrupt_at;                    /* the next read of that block is corrupted */
     uint32_t l3_readfail_at;                   /* reads of that block fail afterwards */
     uint32_t fail_read_at, fail_read_lba;
+    uint32_t arm_rf_at, arm_rf_lba;            /* Stage 3D: after write N, reads of LBA fail */
     uint32_t corrupt_next_read_lba, corrupt_offset;
     int corrupt_next_read_lba_valid;
     void (*on_init)(uint32_t init_number);     /* e.g. change the medium between phases */
