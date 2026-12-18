@@ -33,6 +33,7 @@
 #include "fat_defs.h"
 #include "fat_access.h"
 #include "fat_table.h"
+#include "fat_perf.h"
 
 #ifndef FAT_BUFFERS
     #define FAT_BUFFERS 1
@@ -180,9 +181,13 @@ static int fatfs_fat_writeback(struct fatfs *fs, struct fat_buffer *pcur)
                 // FIO-S1.3-B: write the window to every FAT copy the library
                 // maintains (all copies when mirrored, the active one otherwise).
                 // On failure the window stays dirty; a retry rewrites all copies.
+                FATFS_PERF_INC(fat_wb);
                 for (k = 0; k < copies; k++)
+                {
+                    FATFS_PERF_ADD(fat_wb_sectors, sectors);
                     if (!fs->disk_io.write_media(pcur->address + k * fs->fat_sectors, pcur->sector, sectors))
                         return 0;
+                }
             }
 
             pcur->dirty = 0;
@@ -243,6 +248,7 @@ static struct fat_buffer *fatfs_fat_read_sector(struct fatfs *fs, uint32 sector)
     // We found the sector already in FAT buffer chain
     if (pcur)
     {
+        FATFS_PERF_INC(fat_hits);
         pcur->ptr = (uint8 *)(pcur->sector + ((sector - pcur->address) * FAT_SECTOR_SIZE));
         return pcur;
     }
@@ -263,6 +269,8 @@ static struct fat_buffer *fatfs_fat_read_sector(struct fatfs *fs, uint32 sector)
     pcur->address = start;
 
     // Read next sector
+    FATFS_PERF_INC(fat_loads);
+    FATFS_PERF_ADD(fat_load_sectors, count);
     if (!fs->disk_io.read_media(pcur->address, pcur->sector, count))
     {
         // Read failed, invalidate buffer address
@@ -335,6 +343,8 @@ uint32 fatfs_find_next_cluster(struct fatfs *fs, uint32 current_cluster)
     uint32 fat_sector_offset, position;
     uint32 nextcluster;
     struct fat_buffer *pbuf;
+
+    FATFS_PERF_INC(next_cluster);
 
     // Why is '..' labelled with cluster 0 when it should be 2 ??
     if (current_cluster == 0)
@@ -497,6 +507,8 @@ int fatfs_fat_get_raw(struct fatfs *fs, uint32 cluster, uint32 *value)
     uint32 fat_sector_offset, position;
     struct fat_buffer *pbuf;
 
+    FATFS_PERF_INC(fat_raw);
+
     if (cluster < 2 || cluster > fatfs_max_cluster(fs))
         return 0;
 
@@ -545,6 +557,8 @@ int fatfs_find_blank_cluster(struct fatfs *fs, uint32 start_cluster, uint32 *fre
 
     for (scanned = 0; scanned <= max - 2; scanned++)
     {
+        FATFS_PERF_INC(alloc_entries);
+
         // Find which sector of FAT table to read
         if (fs->fat_type == FAT_TYPE_16)
             fat_sector_offset = current_cluster / 256;
@@ -620,6 +634,8 @@ int fatfs_find_blank_clusters(struct fatfs *fs, uint32 start_cluster, uint32 wan
 
     for (scanned = 0; scanned <= max - 2 && found < want; scanned++)
     {
+        FATFS_PERF_INC(alloc_entries);
+
         if (fs->fat_type == FAT_TYPE_16)
             fat_sector_offset = current_cluster / 256;
         else

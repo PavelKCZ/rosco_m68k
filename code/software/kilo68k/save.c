@@ -8,6 +8,7 @@
 #include "fsave.h"
 #include "prompt.h"
 #include "terminal.h"
+#include "perf.h"
 
 #define BLOCKED_TEXT "WRITES BLOCKED AFTER A CARD ERROR; CHECK THE CARD ON A PC"
 #define MIXED_TEXT "Mixed line endings will be saved as LF only. Continue? (y/n) "
@@ -200,7 +201,14 @@ int save_as_command(struct editor *e) {
     enum fsave_status status;
     int decision;
 
+#ifdef KILO_PERF
+    if (fsave_writes_blocked()) {
+        perf_op_noio(PO_SAVE_REFUSED, docid_get()->name, 0, -1);
+        return message(e, BLOCKED_TEXT);
+    }
+#else
     if (fsave_writes_blocked()) return message(e, BLOCKED_TEXT);                 /* S1 */
+#endif
     decision = prompt_path(e, "Save as: ",
                            docid_get()->name[0] ? docid_get()->name : "/");     /* S2 */
     if (decision < 0) return -1;
@@ -211,6 +219,9 @@ int save_as_command(struct editor *e) {
     pre = fsave_check_path(path);                                               /* S3 */
     if (pre != FR_NONE) {
         struct fsave_report r0;
+#ifdef KILO_PERF
+        perf_op_noio(PO_SAVE_REFUSED, path, 0, (int)pre);
+#endif
         r0.status = FSAVE_REFUSED;
         r0.reason = pre;
         r0.primary = 0;
@@ -235,8 +246,14 @@ int save_as_command(struct editor *e) {
         terminal_overrun_ack();
         return message(e, "SAVE CANCELLED: INPUT OVERRUN, KEYS LOST");
     }
+#ifdef KILO_PERF
+    perf_op_begin(perf_unnamed() ? PO_SAVE_UNNAMED : PO_SAVE_AS, path, docser_length(e, eol));
+#endif
     status = fsave_save_as(e, path, eol, terminal_service_discard, NULL,
                            progress, e, &report);                               /* S6-S15 */
+#ifdef KILO_PERF
+    perf_op_end((int)status, (int)report.reason, 0);
+#endif
     if (status == FSAVE_OK) {                                                   /* C */
         struct doc_disk disk;
         fsave_disk_identity(&report, &disk);    /* Stage 3C: verified baseline */
@@ -349,8 +366,14 @@ static int replace_command(struct editor *e) {
         terminal_overrun_ack();
         return message(e, "SAVE CANCELLED: INPUT OVERRUN, KEYS LOST");
     }
+#ifdef KILO_PERF
+    perf_op_begin(PO_REPLACE, doc_path, docser_length(e, eol));
+#endif
     status = fsave_replace(e, doc_path, eol, &docid_get()->disk, terminal_service_discard, NULL,
                            progress, e, &rreport);
+#ifdef KILO_PERF
+    perf_op_end((int)status, (int)rreport.reason, 0);
+#endif
     if (status == FREP_OK || status == FREP_OK_CLEANUP)
         docid_commit_save(e, doc_path, eol, &rreport.final);           /* verified final file */
     docid_set_writes_blocked(fsave_writes_blocked());
@@ -367,9 +390,32 @@ static int replace_command(struct editor *e) {
 const struct fsave_replace_report *save_test_replace_report(void) { return &rreport; }
 #endif
 
+#ifdef KILO_PERF
+/* Stage 6A.1-B: the same decisions, with the outcomes that never reach the
+ * card recorded as operations without I/O. */
+int save_command(struct editor *e) {
+    if (fsave_writes_blocked()) {
+        perf_op_noio(PO_SAVE_REFUSED, docid_get()->name, 0, -1);
+        return message(e, BLOCKED_TEXT);
+    }
+    if (!docid_get()->name[0]) {
+        int r;
+        perf_set_unnamed(1);
+        r = save_as_command(e);
+        perf_set_unnamed(0);
+        return r;
+    }
+    if (!e->dirty) {
+        perf_op_noio(PO_SAVE_CLEAN, docid_get()->name, 0, 0);
+        return message(e, "NO CHANGES TO SAVE");
+    }
+    return replace_command(e);
+}
+#else
 int save_command(struct editor *e) {
     if (fsave_writes_blocked()) return message(e, BLOCKED_TEXT);
     if (!docid_get()->name[0]) return save_as_command(e);
     if (!e->dirty) return message(e, "NO CHANGES TO SAVE");
     return replace_command(e);
 }
+#endif

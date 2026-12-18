@@ -40,6 +40,7 @@
 #include "fat_filelib.h"
 #include "fat_cache.h"
 #include "fat_format.h"
+#include "fat_perf.h"
 
 //-----------------------------------------------------------------------------
 // Locals
@@ -72,19 +73,63 @@ static int _fl_error_since(uint32 io, int logical)
     return (fatfs_io_error_count() != io) ? fatfs_io_error_last() : logical;
 }
 
+#ifdef KILO_PERF
+// Kilo68k Stage 6A.1-B: logical media requests by purpose (fat_perf.h)
+struct fatfs_perf fatfs_perf;
+unsigned char fatfs_perf_tag;
+
+static void _fl_perf_request(int write, uint32 sector, uint32 count)
+{
+    int cls;
+
+    if (fatfs_perf_tag == FATFS_PERF_TAG_ATTACH)
+        cls = FATFS_PERF_ATTACH;
+    else if (sector < _fs.fat_begin_lba)
+        cls = FATFS_PERF_RSVD;
+    else if (sector < _fs.cluster_begin_lba)
+        cls = FATFS_PERF_FAT;
+    else if (fatfs_perf_tag == FATFS_PERF_TAG_DATA &&
+             !(_fs.fat_type == FAT_TYPE_16 && sector < _fs.cluster_begin_lba + _fs.rootdir_sectors))
+        cls = FATFS_PERF_DATA;
+    else
+        cls = FATFS_PERF_DIR;
+
+    if (write)
+    {
+        fatfs_perf.wr_calls++;
+        fatfs_perf.wr_sectors += count;
+        fatfs_perf.wr_class[cls] += count;
+    }
+    else
+    {
+        fatfs_perf.rd_calls++;
+        fatfs_perf.rd_sectors += count;
+        fatfs_perf.rd_class[cls] += count;
+    }
+}
+#endif
+
 // Media callbacks installed by fl_attach_media: they record every failure.
 static int _fl_media_read(uint32 sector, uint8 *buffer, uint32 sector_count)
 {
+#ifdef KILO_PERF
+    _fl_perf_request(0, sector, sector_count);
+#endif
     if (_user_read_media(sector, buffer, sector_count))
         return 1;
+    FATFS_PERF_INC(rd_fail);
     fatfs_io_error_note(FL_ERR_READ);
     return 0;
 }
 
 static int _fl_media_write(uint32 sector, uint8 *buffer, uint32 sector_count)
 {
+#ifdef KILO_PERF
+    _fl_perf_request(1, sector, sector_count);
+#endif
     if (_user_write_media(sector, buffer, sector_count))
         return 1;
+    FATFS_PERF_INC(wr_fail);
     fatfs_io_error_note(FL_ERR_WRITE);
     return 0;
 }
@@ -226,6 +271,8 @@ static int _open_directory(char *path, uint32 *pathCluster, int policy, int *leg
     static char currentfolder[FATFS_MAX_LONG_FILENAME];
     struct fat_dir_entry sfEntry;
     uint32 startcluster;
+
+    FATFS_PERF_INC(path_res);
 
     if (legacy_parent)
         *legacy_parent = 0;
@@ -884,10 +931,14 @@ static int _read_sectors(FL_FILE* file, uint32 offset, uint8 *buffer, uint32 cou
     lba = fatfs_lba_of_cluster(&_fs, Cluster) + Sector;
 
     // Read sector of file
+    FATFS_PERF_TAG(FATFS_PERF_TAG_DATA);
     if (fatfs_sector_read(&_fs, lba, buffer, count))
+    {
+        FATFS_PERF_TAG(FATFS_PERF_TAG_REGION);
         return (int)count;
-    else
-        return -1;
+    }
+    FATFS_PERF_TAG(FATFS_PERF_TAG_REGION);
+    return -1;
 }
 
 //-----------------------------------------------------------------------------
@@ -955,8 +1006,13 @@ int fl_attach_media(fn_diskio_read rd, fn_diskio_write wr)
     _fs.disk_io.read_media = rd ? _fl_media_read : NULL;
     _fs.disk_io.write_media = wr ? _fl_media_write : NULL;
 
+    FATFS_PERF_INC(attach);
+
     // Initialise FAT parameters
-    if ((res = fatfs_init(&_fs)) != FAT_INIT_OK)
+    FATFS_PERF_TAG(FATFS_PERF_TAG_ATTACH);
+    res = fatfs_init(&_fs);
+    FATFS_PERF_TAG(FATFS_PERF_TAG_REGION);
+    if (res != FAT_INIT_OK)
     {
         FAT_PRINTF(("FAT_FS: Error could not load FAT details (%d)!\r\n", res));
         FL_SET_ERROR(FL_ERR_MOUNT);
@@ -1447,8 +1503,13 @@ static uint32 _write_sectors(FL_FILE* file, uint32 offset, uint8 *buf, uint32 co
     // Calculate write address
     lba = fatfs_lba_of_cluster(&_fs, Cluster) + SectorNumber;
 
+    FATFS_PERF_TAG(FATFS_PERF_TAG_DATA);
     if (fatfs_sector_write(&_fs, lba, buf, count))
+    {
+        FATFS_PERF_TAG(FATFS_PERF_TAG_REGION);
         return count;
+    }
+    FATFS_PERF_TAG(FATFS_PERF_TAG_REGION);
 
     // FIO-S1.3-C (W17): the data did not reach the medium; undo the extension
     // made by this call (the cluster holds no file data)
@@ -2160,6 +2221,8 @@ int fl_remove( const char * filename )
     int res = -1;
     int err;
     uint32 io;
+
+    FATFS_PERF_INC(remove);
 
     // If first call to library, initialise
     CHECK_FL_INIT();
@@ -2903,6 +2966,7 @@ out:
 
 int fl_exchange(const char *original, const char *replacement, int *outcome)
 {
+    FATFS_PERF_INC(xchg);
     return _xchg_run(original, replacement, outcome, 0);
 }
 
@@ -2910,6 +2974,7 @@ int fl_exchange_check(const char *a, const char *b)
 {
     int outcome;
 
+    FATFS_PERF_INC(xchg_check);
     return _xchg_run(a, b, &outcome, 1);
 }
 
@@ -2950,7 +3015,10 @@ int fl_free_clusters_at_least(uint32 need)
     for (c = 2; c <= max && c >= 2; c++)
     {
         uint32 io = fatfs_io_error_count();
-        uint32 v = fatfs_find_next_cluster(&_fs, c);
+        uint32 v;
+
+        FATFS_PERF_INC(freecnt_entries);
+        v = fatfs_find_next_cluster(&_fs, c);
 
         if (fatfs_io_error_count() != io)
         {

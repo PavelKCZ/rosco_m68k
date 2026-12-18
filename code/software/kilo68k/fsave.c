@@ -18,6 +18,7 @@
 #include <stddef.h>
 #include <string.h>
 #include "fsave.h"
+#include "perf.h"
 #include <fat_table.h>   /* FATFS_FSINFO_* (after fsave.h: needs struct fatfs) */
 
 #define SECTOR 512U
@@ -87,7 +88,7 @@ static int fsave_media_write(uint32 sector, uint8 *buffer, uint32 count) {
     struct fsave_counters *w = &rep->w;
     ++w->callbacks;
     if (!gate_open || (phase != PH_RW_WRITE && phase != PH_RW_CLEANUP)) {
-        ++w->rejected;
+        ++w->rejected; PERF_INC(wr_rejected);
         /* RV-S1R2-R1-02: a write request while the gate is closed without a
          * recorded cause is a contract violation; it is never passed on. */
         if (gate_cause == GC_NONE) {
@@ -97,21 +98,22 @@ static int fsave_media_write(uint32 sector, uint8 *buffer, uint32 count) {
         return 0;
     }
     if (count == 0 || count > fence.max_count) {
-        ++w->rejected; ++w->fence_violations;
+        ++w->rejected; PERF_INC(wr_rejected); ++w->fence_violations;
         lock_cause(GC_BOUNDS, sector);
         return 0;
     }
     if (!fsave_fence_allows(&fence, sector, count)) {
-        ++w->rejected; ++w->fence_violations;
+        ++w->rejected; PERF_INC(wr_rejected); ++w->fence_violations;
         lock_cause(GC_FENCE, sector);
         return 0;
     }
     for (i = 0; i < count; ++i) {
         uint8 *src = buffer + i * SECTOR;
         ++w->attempted;
-        if (!SD_write_block(fio_card(), sector + i, src)) { lock_cause(GC_FW, sector + i); return 0; }
+        if (!PERF_SD_WRITE(SD_write_block(fio_card(), sector + i, src))) { lock_cause(GC_FW, sector + i); return 0; }
         ++w->fw_ok;
-        if (!SD_read_block(fio_card(), sector + i, l3_buf)) {
+        PERF_INC(rd_l3);
+        if (!PERF_SD_READ(SD_read_block(fio_card(), sector + i, l3_buf))) {
             ++w->l3_read_fail;
             lock_cause(GC_L3_READ, sector + i);
             return 0;
@@ -445,12 +447,13 @@ static void *svc_ctx;
  * storage sequence itself continues to its defined end. */
 static void service(void) {
     if (!svc || rep->service_failed) return;
-    if (svc(svc_ctx) < 0) rep->service_failed = 1;
+    if (PERF_SVC(svc(svc_ctx)) < 0) rep->service_failed = 1;
 }
 
 static int sd_read_ctx(void *context, uint32_t lba, uint8_t *buf) {
     (void)context;
-    return SD_read_block(fio_card(), lba, buf) ? 1 : 0;
+    PERF_INC(rd_probe);
+    return PERF_SD_READ(SD_read_block(fio_card(), lba, buf)) ? 1 : 0;
 }
 
 static void fail(enum fsave_stage stage, enum fsave_reason reason) {
@@ -466,8 +469,8 @@ static int sd_probe(struct fsave_raw *a, enum fsave_stage stage) {
     int card_ok;
     unsigned int g;
     if (!SD_check_support()) { fail(stage, FR_NOSD); return -1; }
-    if (SD_initialize(fio_card()) != SD_INIT_OK) { fail(stage, FR_SDINIT); return -1; }
-    card = SD_get_size(fio_card());
+    if (PERF_SD_INIT(SD_initialize(fio_card())) != SD_INIT_OK) { fail(stage, FR_SDINIT); return -1; }
+    card = PERF_SD_CSD(SD_get_size(fio_card()));
     card_ok = card != 0;      /* SD_get_size reports failure as 0 (sdcard.c) */
     g = fsave_probe_raw(card_ok, card, sd_read_ctx, NULL, probe_buf, a);
     if (g != FSAVE_G_OK) {
@@ -583,7 +586,7 @@ static int verify(enum fsave_vmode mode, const struct editor *e, const char *pat
         goto cleanup;
     }
     if (!bytes_equal(&raw_v, &raw_rw, sizeof(raw_v))) { vf = V_MEDIA; goto cleanup; }   /* G18 */
-    if (fl_attach_media(fio_media_read, NULL) != FAT_INIT_OK) {
+    if (PERF_ATTACH(fl_attach_media(fio_media_read, NULL)) != FAT_INIT_OK) {
         rep->v_err = fl_last_error();
         vf = V_MOUNT;
         goto cleanup;
@@ -662,9 +665,10 @@ static int verify(enum fsave_vmode mode, const struct editor *e, const char *pat
             }
         crc = fio_crc32(crc, vbuf, want);
         pos += want;
+        PERF_ADD(verify_bytes, want);
         rep->verified = pos;
         service();
-        if (progress && (pos % 16384U == 0 || pos == len)) progress(pctx, 1, pos, len);
+        if (progress && (pos % 16384U == 0 || pos == len)) PERF_TIMED_VOID(ui, ui_ticks, progress(pctx, 1, pos, len));
     }
     {
         int n = fl_fread(vbuf, 1, 1, f);
@@ -754,6 +758,7 @@ enum fsave_status fsave_save_as(const struct editor *e, const char *path, enum d
     pr = fsave_check_path(path);
     if (pr != FR_NONE) { fail(FS_VALIDATE, pr); return finish(FSAVE_REFUSED); }
 
+    PERF_PHASE(PP_SA_RO);
     /* S6: read-only preflight (no write callback exists) */
     if (fio_mounted()) {
         fl_shutdown();
@@ -765,7 +770,7 @@ enum fsave_status fsave_save_as(const struct editor *e, const char *path, enum d
     phase = PH_RO;
     if (sd_probe(&raw_ro, FS_RO_PROBE) != 0) return finish(FSAVE_REFUSED);
     service();
-    if (fl_attach_media(fio_media_read, NULL) != FAT_INIT_OK) {
+    if (PERF_ATTACH(fl_attach_media(fio_media_read, NULL)) != FAT_INIT_OK) {
         rep->primary = fl_last_error();
         fail(FS_RO_ATTACH, FR_MOUNT);
         return finish(FSAVE_REFUSED);
@@ -790,6 +795,7 @@ enum fsave_status fsave_save_as(const struct editor *e, const char *path, enum d
     if (rep->service_failed) fail(FS_RO_SHUTDOWN, FR_SERVICE);
     if (rep->stage != FS_NONE) return classify();
 
+    PERF_PHASE(PP_SA_RW);
     /* S8: fresh writable attach; the gate stays closed */
     phase = PH_RW_ATTACH;
     if (sd_probe(&raw_rw, FS_RW_PROBE) != 0) {
@@ -805,7 +811,7 @@ enum fsave_status fsave_save_as(const struct editor *e, const char *path, enum d
     }
     service();
     if (rep->service_failed) { fail(FS_RW_PROBE, FR_SERVICE); return finish(FSAVE_REFUSED); }
-    if (fl_attach_media(fio_media_read, fsave_media_write) != FAT_INIT_OK) {
+    if (PERF_ATTACH(fl_attach_media(fio_media_read, fsave_media_write)) != FAT_INIT_OK) {
         rep->primary = fl_last_error();
         fail(FS_RW_ATTACH, FR_MOUNT);
         return classify();
@@ -835,6 +841,7 @@ enum fsave_status fsave_save_as(const struct editor *e, const char *path, enum d
         return classify();
     }
 
+    PERF_PHASE(PP_SA_CREATE);
     /* S10: exclusive create; the gate opens only now */
     if (writes_blocked || gate_cause != GC_NONE) {
         lock_end_of_rw();
@@ -875,6 +882,7 @@ enum fsave_status fsave_save_as(const struct editor *e, const char *path, enum d
     }
     service();
 
+    PERF_PHASE(PP_SA_WRITE);
     /* S11: serialize and write in 512-byte chunks */
     if (gate_cause == GC_NONE) {
         docser_init(&ser, e, eol_used);
@@ -907,13 +915,15 @@ enum fsave_status fsave_save_as(const struct editor *e, const char *path, enum d
                 break;
             }
             rep->accepted += n;
+            PERF_ADD(write_bytes, n);
             if (gate_cause != GC_NONE) { fail(FS_WRITE, FR_LIB); break; }
             service();
             if (progress && (rep->accepted % 16384U == 0 || rep->accepted == rep->expected))
-                progress(pctx, 0, rep->accepted, rep->expected);
+                PERF_TIMED_VOID(ui, ui_ticks, progress(pctx, 0, rep->accepted, rep->expected));
         }
     }
 
+    PERF_PHASE(PP_SA_CLOSE);
     /* S12: close; CLOSE-GATE before any further library call (A4) */
     phase = PH_RW_CLEANUP;
     rep->close_rc = fl_fclose(h);
@@ -942,6 +952,7 @@ enum fsave_status fsave_save_as(const struct editor *e, const char *path, enum d
     if (gate_cause == GC_NONE && rep->primary == FL_OK && rep->accepted == rep->expected &&
         rep->close_rc == 0 && rep->close_err == FL_OK && rep->close_rb == FL_OK &&
         rep->shut_err == FL_OK && counters_clean()) {
+        PERF_PHASE(PP_SA_VERIFY);
         if (verify(VM_FULL, e, path, eol_used, rep->expected, progress, pctx) == 0)
             return finish(FSAVE_OK);
         fail(FS_VERIFY, FR_VERIFY);
@@ -952,6 +963,7 @@ enum fsave_status fsave_save_as(const struct editor *e, const char *path, enum d
     if (nospace_candidate && gate_cause == GC_NONE && rep->close_rc == 0 &&
         rep->close_err == FL_OK && rep->close_rb == FL_OK && rep->shut_err == FL_OK &&
         counters_clean()) {
+        PERF_PHASE(PP_SA_VERIFY);
         if (verify(VM_PREFIX, e, path, eol_used, rep->accepted, progress, pctx) == 0)
             return finish(FSAVE_FAILED_CLEAN_PARTIAL);
         return finish(FSAVE_FAILED_UNCERTAIN);
@@ -1021,6 +1033,7 @@ static int raw_crc(const char *path, uint32_t size, uint32_t *crc) {
         if (n != (int)want || err != FL_OK) { rep->primary = err; ok = 0; break; }
         *crc = fio_crc32(*crc, vbuf, want);
         pos += want;
+        PERF_ADD(rawcrc_bytes, want);
         service();
     }
     if (ok) {
@@ -1060,7 +1073,7 @@ static int rw_session(struct fsave_replace_report *rr, uint32_t previous_generat
     if (sd_probe(&raw_rw, FS_RW_PROBE) != 0) { rr->reason = FR_CHANGED; return -1; }
     if (!bytes_equal(&raw_rw, &raw_pre, sizeof(raw_rw))) { rr->reason = FR_CHANGED; return -1; }
     service();
-    if (fl_attach_media(fio_media_read, fsave_media_write) != FAT_INIT_OK) {
+    if (PERF_ATTACH(fl_attach_media(fio_media_read, fsave_media_write)) != FAT_INIT_OK) {
         rep->primary = fl_last_error();
         rr->reason = FR_MOUNT;
         return -1;
@@ -1113,6 +1126,7 @@ enum fsave_rstatus fsave_replace(const struct editor *e, const char *path, enum 
     phase = PH_IDLE;
     expected = docser_length(e, eol_used);
 
+    PERF_PHASE(PP_R0);
     /* R0: deterministic checks, no card access */
     if (writes_blocked) return refuse(rr, FR_BLOCKED);
     if (eol_used != DOC_EOL_LF && eol_used != DOC_EOL_CRLF && eol_used != DOC_EOL_CR)
@@ -1125,6 +1139,7 @@ enum fsave_rstatus fsave_replace(const struct editor *e, const char *path, enum 
         return refuse(rr, FR_TMPNAME);
     if (!build_tmp_path(path)) return refuse(rr, FR_TMPPATH);
 
+    PERF_PHASE(PP_R1);
     /* R1: read-only preflight */
     if (fio_mounted()) {
         fl_shutdown();
@@ -1135,7 +1150,7 @@ enum fsave_rstatus fsave_replace(const struct editor *e, const char *path, enum 
     phase = PH_RO;
     if (sd_probe(&raw_ro, FS_RO_PROBE) != 0) return refuse(rr, rep->reason);
     service();
-    if (fl_attach_media(fio_media_read, NULL) != FAT_INIT_OK) {
+    if (PERF_ATTACH(fl_attach_media(fio_media_read, NULL)) != FAT_INIT_OK) {
         rep->primary = fl_last_error();
         return refuse(rr, FR_MOUNT);
     }
@@ -1166,6 +1181,7 @@ enum fsave_rstatus fsave_replace(const struct editor *e, const char *path, enum 
     raw_pre = raw_ro;
     geo_pre = geo_ro;
 
+    PERF_PHASE(PP_R2);
     /* R2: KILOSAVE.TMP through the unchanged Save As pipeline (new file only) */
     ts = fsave_save_as(e, tmp_path, eol_used, service_fn, service_context, progress, pctx, &rr->tmp);
     rep = &rr->x;
@@ -1177,6 +1193,7 @@ enum fsave_rstatus fsave_replace(const struct editor *e, const char *path, enum 
     }
     last_generation = geo_v.generation;
 
+    PERF_PHASE(PP_R3);
     /* R3: fresh writable session, revalidation, exchange */
     if (rw_session(rr, last_generation) != 0) return rfinish(rr, FREP_NOT_EXCHANGED);
     if (lookup_identity(path, &now, &kind) != 0 || docid_disk_compare(base, &now, 0) != DOC_DISK_MATCH)
@@ -1222,6 +1239,7 @@ enum fsave_rstatus fsave_replace(const struct editor *e, const char *path, enum 
     if (gate_cause != GC_NONE || !counters_clean() || rep->w.attempted != 2)
         return rfinish(rr, FREP_VERIFY_FAILED);
 
+    PERF_PHASE(PP_R4);
     /* R4: full verification of the replaced file; KILOSAVE.TMP must hold the
      * original's chain and size */
     rep = &rr->v;
@@ -1238,6 +1256,7 @@ enum fsave_rstatus fsave_replace(const struct editor *e, const char *path, enum 
         return rfinish(rr, FREP_VERIFY_FAILED);
     last_generation = geo_v.generation;
 
+    PERF_PHASE(PP_R5);
     /* R5: remove KILOSAVE.TMP (the old text) after the ownership checks */
     rep = &rr->c;
     if (rw_session(rr, last_generation) != 0) {
@@ -1265,6 +1284,7 @@ enum fsave_rstatus fsave_replace(const struct editor *e, const char *path, enum 
     if (!rr->removed) writes_blocked = 1;
     last_generation = geo_rw.generation;
 
+    PERF_PHASE(PP_R6);
     /* R6: verify the final file again (and that KILOSAVE.TMP is gone) */
     rep = &rr->v2;
     rep->expected = expected;

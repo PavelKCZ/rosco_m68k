@@ -29,4 +29,5 @@ extern struct hostsd hsd;
 void hostsd_load(const char *path);
 void hostsd_save(const char *path);
 void hostsd_free(void);
+void hostsd_trace_mark(const char *label);   /* Stage 6A.1-B trace boundary */
 #endif

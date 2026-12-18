@@ -7,6 +7,7 @@
 #include "help.h"
 #include "save.h"
 #include "terminal.h"
+#include "perf.h"
 
 #define INPUT_BATCH_BYTES 64U
 
@@ -96,6 +97,16 @@ int kmain(void) {
                     dirty = 1;
                     break;
                 }
+#ifdef KILO_PERF
+                /* Stage 6A.1-B diagnostic keys: Ctrl-B read-only
+                 * microbenchmarks, Ctrl-L the last operation report again.
+                 * Both are modal like help; the document is untouched. */
+                if (key == 2 || key == 12) {
+                    if ((key == 2 ? perf_microbench() : perf_show_last()) < 0) goto cleanup;
+                    dirty = 1;
+                    break;
+                }
+#endif
                 /* O2: a row-25 message stays until the next key event. */
                 if (document.message) {
                     editor_set_message(&document, NULL, 0);
@@ -108,6 +119,11 @@ int kmain(void) {
                                  key == KEY_SAVE ? save_command(&document) :
                                  save_as_command(&document);
                     if (status < 0) goto cleanup;
+#ifdef KILO_PERF
+                    /* the report of the operation just finished (if any) */
+                    if (perf_report_pending() && perf_show_report(document.message) < 0)
+                        goto cleanup;
+#endif
                     if (status > 0) {               /* Ctrl-Q in a prompt */
                         int q = quit_check();
                         if (q < 0) goto cleanup;

@@ -4,7 +4,7 @@ Living status document, updated in place at milestones (see `AGENTS.md`, "Sessio
 Older `docs/KILO_*_CHECKPOINT.md` files and the resume documents in `/home/pavelk/rosco/` are
 historical records.
 
-Last update: 2026-12-17, Stage 3 FIO-REPLACE complete (KILOS3.BIN hardware smoke test 9/9 PASS); next Stage 4 EDIT-BLOCK.
+Last update: 2026-12-18, Stage 6A.1 accepted and closed (physical baseline: directory reads dominate); instrumentation integration and evidence preservation prepared; next Stage 6A.2 cache architecture discussion (not started). Stage 3 FIO-REPLACE committed (`85191c4`). Mandatory constraints ARCH-PWR-01 and ARCH-MEDIA-01 below.
 
 ## Baseline
 
@@ -375,8 +375,8 @@ name in a subdirectory, Save As about 5 s.) No root cause is established.
   initialisation and the final file verification.
 - **SD/file I/O performance is a significant usability problem (high-priority Stage 6
   task before 1.0):** Ctrl-S replacement ≈ 145 s and Open ≈ 15 s for small files on the
-  hardware. A Ctrl-S performs about four full reads, one write and nine SD
-  initialisations. To investigate with UPTICKS instrumentation: SD initialisation latency,
+  hardware. A Ctrl-S replacement performs four full-content reads, one write and eight SD
+  initialisations (corrected from nine by the 6A.0 source audit). To investigate with UPTICKS instrumentation: SD initialisation latency,
   SPI throughput and per-sector overhead, FAT attach and metadata reads, lookups,
   free-cluster search and allocation, the verify phases, raw CRC calculation, repeated
   initialisation/attach, progress display.
@@ -393,11 +393,214 @@ name in a subdirectory, Save As about 5 s.) No root cause is established.
 - `code/software/kilo68k/README.md` does not yet describe Save As or the new prompt keys
   (Stage 7).
 
-## Next
+## Next — revised roadmap (owner decision, 2026-12-17)
 
-- **Stage 3F HARDWARE SMOKE TEST** (pending, owner-operated): `KILOS3.BIN`; proposal in the
-  Stage 3E scratch report.
-- **Stage 4 EDIT-BLOCK** (pending, not started).
-- **Stage 6 (high priority, before 1.0): SD/file I/O performance** — see "Known
-  limitations"; investigate with UPTICKS instrumentation, keep the safety guarantees.
-- Deferred: SD saving performance (Stage 6), README update (Stage 7).
+File-I/O performance comes before further editing features. Stage identifiers are kept;
+execution order:
+1. **Stage 6A — FILE I/O PERFORMANCE AND FILESYSTEM ARCHITECTURE** (next; not started).
+2. Stage 4 — EDIT-BLOCK (deferred until 6A is accepted by the owner).
+3. Stage 5 — EDIT-FIND/REPLACE (Find and Replace; scope to be agreed).
+4. Stage 6B — FINAL PERFORMANCE AND REGRESSION.
+5. Stage 7 — DOCUMENTATION AND KILO68K 1.0 RELEASE (README update included).
+
+**Reference baseline for 6A comparisons:** `85191c4` / KILOS3.BIN (identity above), kept
+unchanged. Owner hardware observations (not instrumented): small-file Ctrl-S replacement
+≈ 145 s, small-file Ctrl-O ≈ 15 s. No root cause established; no numerical target approved.
+
+**Approved architecture direction (owner, 2026-12-18; objectives, not a selected
+design).** Stage 6A may go beyond incremental optimisation and, where technically justified
+by source analysis and measurements, substantially redesign sdfat and the SD/filesystem
+interaction model. Model: the SD card is a normally reliable, continuously attached system
+disk (like an MS-DOS hard disk). Objectives to investigate:
+- initialise the card once per appropriate storage session; keep the mounted filesystem
+  state across file operations where feasible;
+- use the available RAM for FAT, directory and possibly data sector caching;
+- efficient free-cluster allocation (hints, cached free information, bitmaps or other);
+- fewer repeated physical accesses; coalesced metadata updates where appropriate;
+- investigate removing redundant read-backs and repeated full-file verification in normal
+  operation, while still checking device results, error responses, timeouts and write
+  completion; an optional enhanced verification mode for diagnostics;
+- accept the ordinary power-loss risk of a non-journaled FAT during an active write;
+- keep FAT compatibility with modern hosts; allow later reuse by a command shell and other
+  rosco applications.
+No cache algorithm, size, bitmap or replacement policy is selected. Verification steps of
+the E2 exchange are not simply removed: some carry its correctness, outcome classification
+and safe cleanup. If the new operating model needs a different replacement algorithm, that
+must be identified and justified explicitly.
+
+**ARCH-PWR-01 — no graceful shutdown (mandatory; Stage 6A, Kilo68k, sdfat, any future
+resident filesystem service or shell).** rosco_m68k has no software-controlled power-off;
+the power switch is not connected to software, which gets no warning. The user may switch
+off at any time without exit, sync or unmount. Therefore:
+- persistence of a completed file operation must never depend on application or shell
+  termination, periodic background flushing or a shutdown;
+- read caching, write-through caching and write-back caching **within** a file operation
+  are allowed; before an operation reports success, all required dirty data and metadata
+  are flushed to the device and device-level write completion is confirmed; clean sectors
+  may stay cached;
+- no required dirty sector may wait for a later operation, a periodic flush or a shutdown;
+- power loss during an active write is an accepted limitation; an SD write acknowledgement
+  is not claimed as absolute durability (the card controller's internal behaviour is outside
+  software control);
+- a future SYNC/UNMOUNT command may exist but must never be needed to preserve completed
+  operations.
+
+**ARCH-MEDIA-01 — fixed storage, no hot swapping (mandatory, alongside ARCH-PWR-01).** The
+SD card is a fixed system disk (like an internal MS-DOS hard disk). It is inserted or removed
+only with rosco powered off; insertion, removal or replacement while powered on is
+unsupported, and the filesystem need not support it. Routine operations need no repeated
+media identity checks or SD re-initialisation to detect a card exchange; a mounted
+filesystem and its clean cached sectors may stay valid for the storage session.
+Communication errors, device failures, timeouts and failed writes must still be detected and
+handled; a reset, remount, explicit re-initialisation or storage failure must never reuse
+stale cached state. Card detect: the firmware reads no such signal and the r2-family
+schematics route only SPI signals (SPICLK, SPICS, SPICS2, SPIMISO, SPIMOSI) to the SD/SPI
+header — no software-accessible card detect (strong source evidence; the owner's exact board
+and adapter wiring unconfirmed). The model does not depend on it. Note for Stage 7: upstream
+`SDCardGuide.md` says cards may be swapped while powered; Kilo68k documentation must say
+otherwise.
+
+**Stage 6A methodology (owner-accepted 2026-12-18; acceptance criteria agreed after the
+hardware baseline):**
+- 6A.0 architecture and source audit (SD/SPI, sdfat, Kilo68k: current architecture,
+  existing caches, initialisation lifecycle, allocation, verification, dependencies).
+- 6A.1 instrumentation **and physical hardware baseline**: an instrumented build of the
+  reference implementation without intentional file-I/O behaviour changes (100 Hz tick at
+  phase boundaries, operation counters, aggregated output, no serial traffic inside timed
+  loops); owner-operated hardware measurements of SD init, attach, raw sector read/write,
+  write-completion waits, FAT/directory accesses, allocation, data transfer, read-back, full
+  verify, exchange and cleanup, total Ctrl-O/Ctrl-W/Ctrl-S. The emulator serves functional
+  checks and deterministic operation counts only; its elapsed time is not hardware
+  performance. Selected before any cache architecture.
+- 6A.2 cache architecture design (organisation, replacement, RAM, FAT16/FAT32, allocation,
+  dirty management, write ordering, flush boundaries, errors and invalidation, init/mount
+  lifecycle, ARCH-PWR-01, firmware and library consumer compatibility; incremental
+  refactoring vs. redesign).
+- 6A.3 isolated experimental prototype (host tests, emulator; correctness, consistency,
+  sector-operation reduction).
+- 6A.4 comparative owner-operated hardware benchmark, reference vs. experimental,
+  equivalent workloads.
+- 6A.5 production integration, regression, emulator, targeted hardware confirmation.
+
+**Stage 6A.0 (architecture and source audit): complete, 2026-12-18** — static, read-only;
+report `KILO68K_STAGE6A0_AUDIT.md` in the session scratchpad (`stage6a0/`). Main confirmed
+findings (source, not measurements): a Ctrl-S replacement does 8 SD initialisations and 8
+attaches (Save As 3); every directory lookup scans the whole directory (two passes when the
+name exists) and directory sectors are not cached, so a replacement reads about 45 × D
+directory sectors (D = sectors of the directory, e.g. 64 for one 32 KiB FAT32 cluster) and an
+Open about 4 × D; every attach resets the allocation hint, so free-cluster searches start at
+cluster 2 (twice per replacement); FAT write-back writes whole 8-sector windows to every FAT
+copy; every written sector is read back and a replacement reads the content four times; the
+firmware write ignores the SD data-response token (busy end only), so the read-back is
+currently the only detection of a rejected write; SPI is bit-banged (estimated 20–30 ms per
+sector, not measured). E2 itself needs no change; its cost lies in the surrounding probes,
+mounts, lookups and verifications. Hypotheses to measure in 6A.1: directory passes dominate
+on large-cluster cards; FAT scans dominate on full cards; per-sector and SD-init costs.
+
+**6A.0 review conclusions (owner, accepted 2026-12-18):** keep the directory ambiguity and
+structural checks; reduce their physical I/O cost instead of removing them. Evaluate
+directory caching and lifecycle changes separately. Per-sector FAT dirty tracking is a
+candidate if the write-ordering rules are kept. E2 stays the baseline. X6 is split: X6A
+corrected SD driver with the existing verification; X6B revised verification policy only
+after X6A is validated. An application-level SD driver over the firmware SPI interface is a
+preferred candidate (not approved); do not modify the global EFP vectors without a compelling
+reason and safe lifecycle management. Cache invalidation or re-initialisation after an I/O
+failure must never clear the write latch of an uncertain or incomplete write. A matching
+read-back does not replace the data-response token check (a rejected write over identical old
+content compares equal). Assess instrumentation overhead on the MC68010. Do not move FAT
+scans from Save into startup without evaluating startup latency. Not decided: dropping the
+R1 CRC re-read, cache size, allocation bitmap, final verification policy.
+
+**Stage 6A.1** is split into 6A.1-A hardware and media characterization, 6A.1-B
+instrumentation and reference equivalence, 6A.1-C physical hardware baseline.
+
+**Stage 6A.1-A (complete, 2026-12-18; report `KILO68K_STAGE6A1A_REPORT.md` in the session
+scratchpad `stage6a1a/`):**
+- Hardware (owner): MC68010 10 MHz, 5 MiB, board 2.42, firmware 2.43, SanDisk Ultra 32 GB.
+- Card (read-only: udisks `ro` mount and owner-captured MBR/boot sectors): 62 333 952 ×
+  512 B; MBR, one partition 0x0C at LBA 8192 (62 325 760 sectors); FAT32, 32 KiB clusters
+  (64 sectors), 1170 reserved sectors, 2 mirrored FATs of 7607 sectors, 973 584 clusters,
+  root cluster 2, FSInfo at sector 1 (recorded hints: free 973 423, next free 479 449; not
+  verified); about 159–161 clusters (≈ 5 MiB) in use. Root and every existing subdirectory
+  occupy one cluster, so **D = 64 sectors per directory pass**.
+- Estimates (not measurements): Ctrl-O ≈ 256 / 512 / 768 directory sector reads for a file
+  in the root / one / two levels down; Ctrl-S replacement ≈ 2 900 / 6 200 / 9 500. FAT
+  prefix scans are negligible on this nearly empty card; a full FAT scan would read 7607
+  sectors (minutes), so startup-time scans are not acceptable here.
+- Physical ROM (`rosco_m68k_physical_fw243.bin`, disassembled locally): SD write = CMD24,
+  token, 512 B, then up to 2500 byte reads until 0xFF; **the data-response token is not
+  checked**; read = CMD17 with a 200-byte start-token wait, CRC ignored; init constants equal
+  the repository source; TRAP #13 exposes raw SPI (FC 6–14); EFP vectors at 0x44C–0x48C. The
+  ROM is not a byte-identical build of the repository source (LED handling differs), but the
+  inspected SD logic is the same.
+- Card detect: none accessible to software (6A.0).
+- Benchmark workload prepared, not created on the card: `/B6ROOT.TXT` 1 024 B,
+  `/BENCH6A/SMALL.TXT` 1 024 B, `/BENCH6A/MED.TXT` 40 960 B, `/BENCH6A/LARGE.TXT` 119 808 B,
+  `/BENCH6A/SUB/SMALLSUB.TXT` 1 024 B, Save As target `/BENCH6A/NEW1.TXT`; deterministic
+  64-byte LF lines (generator and identities in the report).
+
+**Stage 6A.1-B (instrumentation and reference equivalence): complete, 2026-12-18** (report
+`KILO68K_STAGE6A1B_REPORT.md` in the session scratchpad `stage6a1b/`; changes uncommitted).
+- `-DKILO_PERF` diagnostic configuration: new `kilo68k/perf.c/.h`,
+  `libs/src/sdfat/include/fat_perf.h`; hooks in `fileio.c`, `fsave.c`, `open.c`, `save.c`,
+  `main.c`, `terminal.c`, `Makefile`, `fat_filelib.c`, `fat_access.c`, `fat_table.c`. Without
+  the flag the build is byte-identical to KILOS3.BIN.
+- Counters: physical firmware calls (init, CSD, read, write: attempts, failures, ticks),
+  physical read purpose (library, probe, L3, benchmark), logical library requests by purpose
+  (attach, reserved, FAT, directory, file data), lookups/passes/parent resolutions, FAT
+  window hits/loads/write-backs, allocation and chain activity, attach/exchange/remove,
+  byte volumes. Exclusive phases (Open O.*, Save As S.*, replacement R0–R6 with R2.*) add up
+  to the total; every report shows a reconciliation line. A report screen follows every file
+  operation (Esc); Ctrl-B read-only microbenchmarks; Ctrl-L last report.
+- Equivalence (host, `test-save` 74 runs with a full SD-call trace incl. data hashes):
+  HEAD = modified sources without the flag = instrumented build, identical traces. All
+  relevant host suites and sanitizers rc 0 (incl. new `test-save-perf`/`sanitize-save-perf`).
+- Emulator (FAT32, 64 sectors per cluster, D = 64; not hardware time): CLEAN PASS; Open
+  directory reads 256/512/768 (root/one/two levels), replacement 2693 (root) and 5894 (one
+  level) — the 6A.0/6A.1-A estimates confirmed; overhead vs KILOS3 within ±1 % (method
+  limit), per counter increment 2.7 µs emulated.
+- Diagnostic image **K6A1B.BIN**: 93 128 B, CRC-32 `0x80099CBC`, SHA-256
+  `adb33d5d1edd26ca995346c4f2586a34ea0b3e52a3f89a87439919c9205a46fe` (scratch). Stage 6A.1-C
+  procedure and card package prepared (Save As before the SMALL replacement); not started.
+
+**Stage 6A.1-C (physical hardware baseline): complete, 2026-12-18** (owner-operated, K6A1B;
+report `KILO68K_STAGE6A1C_REPORT.md` and the original serial log in the session scratchpad
+`stage6a1c/`). One full pass H1–H5: 15 operation reports + microbenchmarks, all status 0,
+every reconciliation check OK, no failure; post-test card check (read-only) OK, no
+`KILOSAVE.TMP`.
+- Measured on the MC68010: one sector read 22.9 ms (≈ 22 KB/s, repeated = sequential),
+  write call incl. busy 28.3 ms (busy not separable), SD init 15.5 ms, CRC-32 10.8 µs/byte,
+  512-byte compare 2.37 ms; instrumentation ≈ 0.1–0.2 %.
+- Totals: Open small file root / one / two levels 6.3–6.6 / 12.6 / 18.6 s, Open 117 KiB
+  24.5 s; Save As 37.0 s; replacement root 71.4 s, one level **149.1 s** (matches the earlier
+  ≈ 145 s observation), 117 KiB one level 202.8 s; clean Ctrl-S 0 s.
+- Dominant cost: directory sector reads (5 896 per one-level replacement; ≈ 90 % of its time
+  derived from counts × the measured read cost; 88–95 % of small-file Opens). SD init,
+  attach, probes, FAT scans and writes are minor on this card (lifecycle change alone ≈ 1 %).
+  For large files the full-content verifications and CRC/compare CPU work come next.
+- Preliminary 6A.2 direction (not decided): directory sector caching first (checks kept,
+  write-through, invalidation on errors), lifecycle change as its prerequisite, then
+  verification/driver (X6A, X6B) and CPU work for large files; FAT per-sector write-back and
+  allocation structures low priority on this card.
+- Qualification limits: one board, one card, one pass; directory time is a derived estimate
+  (counts × mean read cost), not a separate measurement; SD busy time is not separable;
+  the instrumentation overhead (≈ 0.1–0.2 %) is an estimate, not a proven error bound; the
+  post-test check covered the benchmark files only (no complete filesystem check).
+
+**Stage 6A.1 closure (accepted by the owner, 2026-12-18).** The instrumentation is kept as a
+reusable development capability (`-DKILO_PERF`, diagnostic build only; Ctrl-B/Ctrl-L exist
+only there — Ctrl-B is reserved for a possible Stage 4 block command in the production
+editor). Evidence package `KILO68K_STAGE6A0_6A1_EVIDENCE_2026-12-18` prepared in scratch
+(838 files, 9.6 MB, without the reproducible 2 GiB emulator images).
+
+**Stage 6A.2 — proposed discussion order (not an approved design):** 1. directory-sector
+caching; 2. storage lifecycle and cache lifetime (operation-scoped and session-scoped
+caches are separate alternatives; a persistent mount is not the only way to keep cache
+contents across the existing attach phases); 3. fewer redundant path resolutions;
+4. corrected SD driver (X6A); 5. verification-policy revision (X6B); 6. CRC and memory
+operation efficiency; 7. FAT dirty-sector tracking; 8. allocation improvements for fuller
+volumes. No cache capacity, replacement policy, ownership model or verification change is
+approved. ARCH-PWR-01 and ARCH-MEDIA-01 remain mandatory.
+
+Deferred independently: general FAT rename and truncate, `.`/`..` in
+`fl_createdirectory`; a future command shell is a separate later project.

@@ -15,6 +15,7 @@
 #include "terminal.h"
 #include "docid.h"
 #include "prompt.h"
+#include "perf.h"
 
 #define CONFIRM "Discard changes? (y/n) "
 
@@ -78,7 +79,13 @@ int open_command(struct editor *e) {
         terminal_overrun_ack();
         return finish(e, "OPEN CANCELLED: INPUT OVERRUN, KEYS LOST");
     }
+#ifdef KILO_PERF
+    perf_op_begin(PO_OPEN, path, 0);
+#endif
     error = fio_open_document(e, path, terminal_service_discard, NULL, &result);
+#ifdef KILO_PERF
+    perf_op_end((int)error, 0, result.raw_size);
+#endif
     /* A service failure has latched a transport error: nothing can be shown. */
     if (error == FIO_ERR_SERVICE) return -1;
     /* After success the document is already replaced; a failure here is a

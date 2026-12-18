@@ -313,6 +313,10 @@ static enum terminal_input_result parse_byte(unsigned char c, int *key) {
         if (c == 21 || c == 7) { *key = c; return TERMINAL_INPUT_EVENT; }
 #endif
 #endif
+#ifdef KILO_PERF
+        /* Stage 6A.1-B: Ctrl-B microbenchmarks, Ctrl-L last report. */
+        if (c == 2 || c == 12) { *key = c; return TERMINAL_INPUT_EVENT; }
+#endif
         if (c == 13) *key = KEY_ENTER; /* Raw CR; LF is always ignored. */
         else if (c == 8 || c == 127) *key = KEY_BACKSPACE;
         else if (c == 15) *key = KEY_OPEN;   /* O2: Ctrl-O */

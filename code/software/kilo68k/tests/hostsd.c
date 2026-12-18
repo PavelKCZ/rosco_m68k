@@ -9,6 +9,34 @@
 
 struct hostsd hsd;
 
+/* Stage 6A.1-B: optional ordered trace of every SD call (reference
+ * equivalence). Enabled by the environment variable HOSTSD_TRACE (a file
+ * path, appended); never changes the behaviour of the layer. */
+static FILE *trace;
+static int trace_checked;
+
+static FILE *trace_file(void) {
+    if (!trace_checked) {
+        const char *p = getenv("HOSTSD_TRACE");
+        trace_checked = 1;
+        if (p && *p) trace = fopen(p, "a");
+    }
+    return trace;
+}
+
+static uint32_t trace_sum(const void *data) {
+    const unsigned char *b = data;
+    uint32_t h = 2166136261UL;
+    unsigned int i;
+    for (i = 0; i < 512U; ++i) h = (h ^ b[i]) * 16777619UL;
+    return h;
+}
+
+/* Marks a test-case boundary in the trace (called by the test harness). */
+void hostsd_trace_mark(const char *label) {
+    if (trace_file()) fprintf(trace, "# %s\n", label);
+}
+
 void hostsd_load(const char *path) {
     FILE *f = fopen(path, "rb");
     long n;
@@ -41,6 +69,7 @@ bool SD_check_support(void) { return hsd.support != 0; }
 SDInitStatus SD_initialize(SDCard *sd) {
     ++hsd.inits;
     if (hsd.on_init) hsd.on_init(hsd.inits);
+    if (trace_file()) fprintf(trace, "I %d\n", hsd.init_fail ? 0 : 1);
     sd->initialized = !hsd.init_fail;
     sd->type = SD_CARD_TYPE_SDHC;
     return hsd.init_fail ? SD_INIT_IDLE_FAILED : SD_INIT_OK;
@@ -49,10 +78,21 @@ SDInitStatus SD_initialize(SDCard *sd) {
 uint32_t SD_get_size(SDCard *sd) {
     (void)sd;
     ++hsd.size_calls;
+    if (trace_file()) fprintf(trace, "Z %lu\n", (unsigned long)(hsd.csd_fail ? 0 : hsd.csd_sectors));
     return hsd.csd_fail ? 0 : hsd.csd_sectors;
 }
 
+static bool read_block(SDCard *sd, uint32_t block, void *buf);
+
 bool SD_read_block(SDCard *sd, uint32_t block, void *buf) {
+    bool ok = read_block(sd, block, buf);
+    if (trace_file())
+        fprintf(trace, "R %lu %d %08lx\n", (unsigned long)block, ok ? 1 : 0,
+                (unsigned long)(ok ? trace_sum(buf) : 0));
+    return ok;
+}
+
+static bool read_block(SDCard *sd, uint32_t block, void *buf) {
     assert(sd && buf);
     ++hsd.reads;
     if (hsd.read_log_count < HOSTSD_LOG) hsd.read_log[hsd.read_log_count++] = block;
@@ -68,7 +108,16 @@ bool SD_read_block(SDCard *sd, uint32_t block, void *buf) {
     return true;
 }
 
+static bool write_block(SDCard *sd, uint32_t block, void *buf);
+
 bool SD_write_block(SDCard *sd, uint32_t block, void *buf) {
+    uint32_t sum = trace_file() ? trace_sum(buf) : 0;
+    bool ok = write_block(sd, block, buf);
+    if (trace) fprintf(trace, "W %lu %d %08lx\n", (unsigned long)block, ok ? 1 : 0, (unsigned long)sum);
+    return ok;
+}
+
+static bool write_block(SDCard *sd, uint32_t block, void *buf) {
     assert(sd && buf);
     ++hsd.writes;
     if (hsd.write_log_count < HOSTSD_LOG) hsd.write_log[hsd.write_log_count++] = block;

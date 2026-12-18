@@ -1289,19 +1289,32 @@ static void test_replace_faults(void) {
 int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
     assert(system("mkdir -p build/out") == 0);
+    hostsd_trace_mark("test_save_as_new");
     test_save_as_new();
+    hostsd_trace_mark("test_ctrl_s_named");
     test_ctrl_s_named();
+    hostsd_trace_mark("test_mixed");
     test_mixed();
+    hostsd_trace_mark("test_quit");
     test_quit();
+    hostsd_trace_mark("test_blocked_and_partial");
     test_blocked_and_partial();
+    hostsd_trace_mark("test_long_paths");
     test_long_paths();
+    hostsd_trace_mark("test_cleanup_failure");
     test_cleanup_failure();
+    hostsd_trace_mark("test_disk_identity");
     test_disk_identity();
+    hostsd_trace_mark("test_replace_success");
     test_replace_success();
+    hostsd_trace_mark("test_replace_refusals");
     test_replace_refusals();
+    hostsd_trace_mark("test_replace_faults");
     test_replace_faults();
 #ifndef KILO_TEST_I3_ONLY
+    hostsd_trace_mark("test_overrun");
     test_overrun();
+    hostsd_trace_mark("test_transport_failure");
     test_transport_failure();
 #endif
     hostsd_free();

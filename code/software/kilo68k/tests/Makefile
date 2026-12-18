@@ -210,6 +210,37 @@ build/test-save-i3: $(SAVE_SOURCES) $(SAVE_HEADERS) $(HOSTLIB_OBJS) Makefile
 build/test-save-sanitize: $(SAVE_SOURCES) $(SAVE_HEADERS) $(HOSTLIB_SAN_OBJS) Makefile
 	$(HOST_CC) $(CPPFLAGS) $(CFLAGS) $(SAN) -DKILO_FSAVE_TEST_HOOKS $(SAVE_SOURCES) $(HOSTLIB_SAN_OBJS) $(SAVE_WRAPS) -o $@
 
+# Stage 6A.1-B: the same integration suite with the performance
+# instrumentation compiled into the application and the library. The report
+# screen is not shown (KILO_PERF_NOSHOW), so the scripted terminal input is
+# unchanged; KILO_PERF_HOST_DUMP=1 prints the reports to stderr. With
+# HOSTSD_TRACE=<file> hostsd.c records every SD call for the reference
+# equivalence comparison.
+PERF_DEFS = -DKILO_PERF -DKILO_PERF_HOST -DKILO_PERF_NOSHOW
+HOSTLIB_PERF_OBJS = $(HOSTLIB_NAMES:%=build/hostlib-perf/%.o)
+HOSTLIB_PERF_SAN_OBJS = $(HOSTLIB_NAMES:%=build/hostlib-perf-san/%.o)
+
+build/hostlib-perf/%.o: $(LIBSRC)/%.c ../../libs/src/sdfat/include/fat_perf.h
+	mkdir -p build/hostlib-perf
+	$(HOST_CC) -std=c11 -g -O1 -Wno-unused-function -Wno-unused-parameter -Wno-format $(HOSTLIB_DEFS) -DKILO_PERF -I../../libs/src/sdfat/include -c $< -o $@
+
+build/hostlib-perf-san/%.o: $(LIBSRC)/%.c ../../libs/src/sdfat/include/fat_perf.h
+	mkdir -p build/hostlib-perf-san
+	$(HOST_CC) -std=c11 -g -O1 $(SAN) -Wno-unused-function -Wno-unused-parameter -Wno-format $(HOSTLIB_DEFS) -DKILO_PERF -I../../libs/src/sdfat/include -c $< -o $@
+
+.PHONY: test-save-perf sanitize-save-perf
+test-save-perf: build/test-save-perf build/fixtures/fixtures.json
+	./build/test-save-perf
+
+sanitize-save-perf: build/test-save-perf-sanitize build/fixtures/fixtures.json
+	./build/test-save-perf-sanitize
+
+build/test-save-perf: $(SAVE_SOURCES) ../perf.c ../perf.h $(SAVE_HEADERS) $(HOSTLIB_PERF_OBJS) Makefile
+	$(HOST_CC) $(CPPFLAGS) $(CFLAGS) $(PERF_DEFS) -DKILO_FSAVE_TEST_HOOKS $(SAVE_SOURCES) ../perf.c $(HOSTLIB_PERF_OBJS) $(SAVE_WRAPS) -o $@
+
+build/test-save-perf-sanitize: $(SAVE_SOURCES) ../perf.c ../perf.h $(SAVE_HEADERS) $(HOSTLIB_PERF_SAN_OBJS) Makefile
+	$(HOST_CC) $(CPPFLAGS) $(CFLAGS) $(SAN) $(PERF_DEFS) -DKILO_FSAVE_TEST_HOOKS $(SAVE_SOURCES) ../perf.c $(HOSTLIB_PERF_SAN_OBJS) $(SAVE_WRAPS) -o $@
+
 # FIO-SAVE I1-I4-R1: focused regression tests for RV-I1I4-01..05 (REAL and
 # clearly labelled DOUBLE cases). NEGCTRL_DIR may point to the original
 # I1-I4 candidate sources for the negative control (-DKILO_R1_NEGCONTROL).

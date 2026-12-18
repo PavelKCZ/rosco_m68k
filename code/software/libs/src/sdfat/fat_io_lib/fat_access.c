@@ -36,6 +36,7 @@
 #include "fat_write.h"
 #include "fat_string.h"
 #include "fat_misc.h"
+#include "fat_perf.h"
 
 // FIO-SAVE-L1: byte comparison (the project's cstdlib has no memcmp)
 static int _fatfs_bytes_equal(const void *a, const void *b, int n)
@@ -399,12 +400,14 @@ int fatfs_dir_sector(struct fatfs *fs, uint32 cluster, uint32 offset)
 
     if (lba != fs->currentsector.address)
     {
+        FATFS_PERF_INC(dir_reads);
         fs->currentsector.address = lba;
         if (fs->disk_io.read_media(lba, fs->currentsector.sector, 1))
             return 1;
         fs->currentsector.address = FAT32_INVALID_CLUSTER;
         return 0;
     }
+    FATFS_PERF_INC(dir_hits);
     return 1;
 }
 
@@ -493,6 +496,9 @@ int fatfs_lookup_entry(struct fatfs *fs, uint32 Cluster, const char *name, int p
 
     fatfs_lfn_cache_init(&lfn, 1);
 
+    FATFS_PERF_INC(lookups);
+    FATFS_PERF_INC(lookup_passes);
+
     // Pass 1: every physical slot of the directory
     for (x = 0; ; x++)
     {
@@ -563,6 +569,7 @@ int fatfs_lookup_entry(struct fatfs *fs, uint32 Cluster, const char *name, int p
 
     // Pass 2: the matched short name must be unique (mutations address the
     // entry by its short name)
+    FATFS_PERF_INC(lookup_passes);
     for (x = 0; ; x++)
     {
         if (!fatfs_dir_sector(fs, Cluster, x))

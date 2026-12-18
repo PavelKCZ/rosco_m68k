@@ -19,6 +19,7 @@
 #include <stddef.h>
 #include <sdfat.h>
 #include "fileio.h"
+#include "perf.h"
 
 static char staging[EDITOR_CAPACITY];
 static unsigned char chunk[FIO_CHUNK_BYTES];
@@ -43,6 +44,7 @@ static void crc_init(void) {
 uint32_t fio_crc32(uint32_t crc, const void *data, uint32_t length) {
     const unsigned char *p = data;
     if (!crc_ready) crc_init();
+    PERF_ADD(crc_bytes, length);
     crc = ~crc;
     while (length--) crc = crc_table[(crc ^ *p++) & 0xFFU] ^ (crc >> 8);
     return ~crc;
@@ -55,7 +57,8 @@ SDCard *fio_card(void) { return &card; }
 int fio_media_read(uint32 sector, uint8 *buffer, uint32 sector_count) {
     uint32 i;
     for (i = 0; i < sector_count; ++i) {
-        if (!SD_read_block(&card, sector + i, buffer)) return 0;
+        PERF_INC(rd_lib);
+        if (!PERF_SD_READ(SD_read_block(&card, sector + i, buffer))) return 0;
         buffer += FAT_SECTOR_SIZE;
     }
     return 1;
@@ -67,8 +70,8 @@ int fio_media_read(uint32 sector, uint8 *buffer, uint32 sector_count) {
 enum fio_error fio_mount(void) {
     mounted = 0;
     if (!SD_check_support()) return FIO_ERR_NO_SD_SUPPORT;
-    if (SD_initialize(&card) != SD_INIT_OK) return FIO_ERR_SD_INIT;
-    if (fl_attach_media(fio_media_read, NULL) != FAT_INIT_OK) return FIO_ERR_MOUNT;
+    if (PERF_SD_INIT(SD_initialize(&card)) != SD_INIT_OK) return FIO_ERR_SD_INIT;
+    if (PERF_ATTACH(fl_attach_media(fio_media_read, NULL)) != FAT_INIT_OK) return FIO_ERR_MOUNT;
     mounted = 1;
     return FIO_OK;
 }
@@ -127,6 +130,7 @@ static void *open_file(struct fio_result *r, enum fio_error *error) {
     struct fl_lookup_result lk;
     void *file;
     unsigned int n;
+    PERF_PHASE(PP_O_LOOKUP);
     if (fl_lookup(path_buffer, FL_LOOKUP_LEGACY_READ, &lk) != 0) {
         switch (fl_last_error()) {
         case FL_ERR_AMBIGUOUS: *error = FIO_ERR_AMBIGUOUS; break;
@@ -144,6 +148,7 @@ static void *open_file(struct fio_result *r, enum fio_error *error) {
     r->start_cluster = lk.start_cluster;
     r->attr = lk.attr;
     for (n = 0; n < 11U; ++n) r->sfn[n] = lk.sfn[n];
+    PERF_PHASE(PP_O_FOPEN);
     file = fl_fopen(path_buffer, "r");
     if (!file) *error = FIO_ERR_NOT_FOUND;
     return file;
@@ -178,6 +183,7 @@ enum fio_error fio_read_document(const char *path, char *buffer, uint32_t capaci
 
     file = open_file(r, &error);
     if (!file) return fail(r, error);
+    PERF_PHASE(PP_O_READ);
 
     if (fl_fseek(file, 0, SEEK_END) != 0 || (size = fl_ftell(file)) < 0 ||
         fl_fseek(file, 0, SEEK_SET) != 0) {
@@ -192,7 +198,7 @@ enum fio_error fio_read_document(const char *path, char *buffer, uint32_t capaci
         error = FIO_ERR_TOO_LARGE;
         goto close;
     }
-    if (service && service(context) < 0) { error = FIO_ERR_SERVICE; goto close; }
+    if (service && PERF_SVC(service(context)) < 0) { error = FIO_ERR_SERVICE; goto close; }
 
     for (remaining = r->raw_size; remaining; ) {
         uint32_t want = remaining < FIO_CHUNK_BYTES ? remaining : FIO_CHUNK_BYTES, i;
@@ -201,6 +207,7 @@ enum fio_error fio_read_document(const char *path, char *buffer, uint32_t capaci
         if (n < 0) { error = FIO_ERR_PREMATURE_EOF; goto close; }
         /* a full count with a non-OK error state is inconsistent: a read error */
         if ((uint32_t)n != want || read_err != FL_OK) { error = FIO_ERR_SHORT_READ; goto close; }
+        PERF_ADD(open_bytes, want);
         raw_crc = fio_crc32(raw_crc, chunk, want);
         for (i = 0; i < want; ++i, ++offset) {
             unsigned char c = chunk[i];
@@ -226,7 +233,7 @@ enum fio_error fio_read_document(const char *path, char *buffer, uint32_t capaci
         }
         remaining -= want;
         r->raw_read += want;
-        if (service && service(context) < 0) { error = FIO_ERR_SERVICE; goto close; }
+        if (service && PERF_SVC(service(context)) < 0) { error = FIO_ERR_SERVICE; goto close; }
     }
     if (pending_cr) ++cr;                      /* trailing lone CR */
     r->lf_count = lf;
@@ -238,6 +245,7 @@ enum fio_error fio_read_document(const char *path, char *buffer, uint32_t capaci
     r->doc_crc32 = fio_crc32(0, buffer, out);
 
 close:
+    PERF_PHASE(PP_O_CLOSE);
     fl_fclose(file);
     return fail(r, error);
 }
@@ -251,15 +259,17 @@ enum fio_error fio_open_document(struct editor *e, const char *path,
     if (!e || !path) return fail(r, FIO_ERR_ARGUMENT);
     if (e->capacity != EDITOR_CAPACITY) return fail(r, FIO_ERR_ARGUMENT);
     if (!mounted) {
+        PERF_PHASE(PP_O_MOUNT);
         error = fio_mount();
         if (error != FIO_OK) return fail(r, error);
-        if (service && service(context) < 0) { mounted = 0; return fail(r, FIO_ERR_SERVICE); }
+        if (service && PERF_SVC(service(context)) < 0) { mounted = 0; return fail(r, FIO_ERR_SERVICE); }
     }
     error = fio_read_document(path, staging, EDITOR_CAPACITY, service, context, r);
     if (!keeps_mount(error)) mounted = 0;
     if (error != FIO_OK) return error;
     /* Validation above uses the same byte set as editor_load, which leaves
      * the document untouched if it rejects the text. */
+    PERF_PHASE(PP_O_LOAD);
     if (editor_load(e, staging, r->doc_size) < 0) return fail(r, FIO_ERR_EDITOR);
     return FIO_OK;
 }
