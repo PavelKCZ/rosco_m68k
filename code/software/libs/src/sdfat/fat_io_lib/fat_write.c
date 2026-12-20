@@ -217,6 +217,9 @@ static int fatfs_dir_plan(struct fatfs *fs, uint32 dirCluster, uint32 slots,
     uint32 want;
     int item, nslots, found_run = 0;
     int i;
+#if FATFS_DIR_EOD
+    int eod = 0;
+#endif
 
     // Every field is defined on every return path
     p->start_sector = 0;
@@ -265,6 +268,20 @@ static int fatfs_dir_plan(struct fatfs *fs, uint32 dirCluster, uint32 slots,
         {
             directoryEntry = (struct fat_dir_entry*)(fs->currentsector.sector + FAT_DIR_ENTRY_SIZE * item);
 
+#if FATFS_DIR_EOD
+            // Stage 6A.4-D: every slot from the end-of-directory marker on must
+            // be blank. A used, deleted or LFN slot beyond it is not a live
+            // entry; writing the new entry would move the marker over it and
+            // expose it, so the placement fails closed (no write)
+            if (fs->currentsector.sector[FAT_DIR_ENTRY_SIZE * item] == FILE_HEADER_BLANK)
+                eod = 1;
+            else if (eod)
+            {
+                fatfs_io_error_note(FATFS_ERR_CHAIN);
+                return 0;
+            }
+#endif
+
             if (fatfs_entry_lfn_text(directoryEntry))
             {
                 if (run == 0)
@@ -295,7 +312,37 @@ static int fatfs_dir_plan(struct fatfs *fs, uint32 dirCluster, uint32 slots,
         }
 
         if (found_run)
+        {
+#if FATFS_DIR_EOD
+            // Stage 6A.4-D: a run that reaches the marker moves it to the slot
+            // after the run, which must therefore be blank too (or the end of
+            // the directory); otherwise the write would expose that slot
+            if (eod)
+            {
+                uint32 io = fatfs_io_error_count();
+                int next_blank;
+
+                if (item + 1 < nslots)
+                    next_blank = fs->currentsector.sector[FAT_DIR_ENTRY_SIZE * (item + 1)] == FILE_HEADER_BLANK;
+                else if (!fixed && x + 1 >= FATFS_DIR_MAX_SECTORS_W)
+                    next_blank = 1;     // the slot bound ends the directory
+                else if (fatfs_dir_sector(fs, dirCluster, x + 1))
+                    next_blank = fatfs_dir_slots(fs, dirCluster, x + 1) == 0 ||
+                                 fs->currentsector.sector[0] == FILE_HEADER_BLANK;
+                else if (fatfs_io_error_count() != io)
+                    return 0;           // read or chain failure (recorded)
+                else
+                    next_blank = 1;     // end of the directory
+
+                if (!next_blank)
+                {
+                    fatfs_io_error_note(FATFS_ERR_CHAIN);
+                    return 0;
+                }
+            }
+#endif
             break;
+        }
 
         x++;
     }

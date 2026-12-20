@@ -9,6 +9,17 @@
 // Configuration
 //-------------------------------------------------------------
 
+// Kilo68k Stage 6A.5: FAT end-of-directory termination. 1 = the first slot
+// with DIR_Name[0] == 0x00 ends every directory scan (lookup, SFN occupancy,
+// listing, entry placement); slots beyond it are not in use, and a placement
+// that would move the marker over a non-blank slot is refused before any
+// write. 0 = the reference behaviour (every physical slot of the chain is
+// examined). The default stays 0 for all sdfat clients; the Kilo68k
+// production build enables it with -DFATFS_DIR_EOD=1 (see kilo68k/Makefile).
+#ifndef FATFS_DIR_EOD
+    #define FATFS_DIR_EOD                   0
+#endif
+
 // Is the processor little endian (1) or big endian (0)
 #ifndef FATFS_IS_LITTLE_ENDIAN
     #define FATFS_IS_LITTLE_ENDIAN          1

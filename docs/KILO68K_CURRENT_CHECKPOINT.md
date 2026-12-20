@@ -4,7 +4,7 @@ Living status document, updated in place at milestones (see `AGENTS.md`, "Sessio
 Older `docs/KILO_*_CHECKPOINT.md` files and the resume documents in `/home/pavelk/rosco/` are
 historical records.
 
-Last update: 2026-12-18, Stage 6A.1 accepted and closed (physical baseline: directory reads dominate); instrumentation integration and evidence preservation prepared; next Stage 6A.2 cache architecture discussion (not started). Stage 3 FIO-REPLACE committed (`85191c4`). Mandatory constraints ARCH-PWR-01 and ARCH-MEDIA-01 below.
+Last update: 2026-12-20, Stage 6A.5-C: FAT end-of-directory termination (E0) integrated in the working tree (not yet committed), hardware validated in 6A.5-B; the directory-sector cache stays outside the repository (preserved, deferred). Next: commit review, then Stage 4 EDIT-BLOCK. Mandatory constraints ARCH-PWR-01 and ARCH-MEDIA-01 below.
 
 ## Baseline
 
@@ -373,8 +373,11 @@ name in a subdirectory, Save As about 5 s.) No root cause is established.
   test). Not investigated; deferred to Stage 6. Possible contributors (hypotheses only): SPI
   throughput, FAT allocation, per-sector write/read-back verification, the fresh SD
   initialisation and the final file verification.
-- **SD/file I/O performance is a significant usability problem (high-priority Stage 6
-  task before 1.0):** Ctrl-S replacement ≈ 145 s and Open ≈ 15 s for small files on the
+- **SD/file I/O performance (resolved for practical use in Stage 6A.5, see below):** with
+  end-of-directory termination a small-file Ctrl-S replacement takes ≈ 14 s (was ≈ 149 s),
+  Open < 1 s (was 6–19 s), Save As ≈ 4.6 s (was 37 s); LARGE (117 KiB) replacement ≈ 69 s.
+  The remaining cost is mainly SD reads at 22.9 ms per sector. Historical text:
+  Ctrl-S replacement ≈ 145 s and Open ≈ 15 s for small files on the
   hardware. A Ctrl-S replacement performs four full-content reads, one write and eight SD
   initialisations (corrected from nine by the 6A.0 source audit). To investigate with UPTICKS instrumentation: SD initialisation latency,
   SPI throughput and per-sector overhead, FAT attach and metadata reads, lookups,
@@ -602,5 +605,112 @@ operation efficiency; 7. FAT dirty-sector tracking; 8. allocation improvements f
 volumes. No cache capacity, replacement policy, ownership model or verification change is
 approved. ARCH-PWR-01 and ARCH-MEDIA-01 remain mandatory.
 
+**Stage 6A.1 integration and cleanup (2026-12-18):** commit `6ddb1ba` "feat(kilo68k): add
+optional file I/O performance instrumentation" (parent `85191c4`, 18 files) pushed to the
+fork; remote `feature/kilo-editor` = `6ddb1ba` (verified with ls-remote). Permanent evidence
+`kilo68k_diag/KILO68K_STAGE6A0_6A1_EVIDENCE_2026-12-18/` (839 files, manifest SHA-256
+`71b301be…83e2`, verified). Scratch cleanup D1–D5 done (≈ 27.8 GiB reclaimed: the four 2 GiB
+benchmark images, the eight session work-image copies, redundant build/host trees and host
+test outputs); retained: instrumented build tree with libraries, host source tree, reports,
+logs, traces, session evidence without images, lab manifests/inputs/scenarios, KILOS3/K6A1B
+binaries. Next: Stage 6A.2 discussion (not started).
+
 Deferred independently: general FAT rename and truncate, `.`/`..` in
 `fl_createdirectory`; a future command shell is a separate later project.
+
+**Stage 6A.2–6A.4-A (2026-12-19): experimental directory-sector cache — outside the
+repository.**
+- **Design (6A.2-A…E, consolidated in 6A.2-E):**
+  - L1 attach-scoped, clean-only, static `fat_dcache` in sdfat (fully associative, hash index,
+    fill-until-full, absolute-LBA keys);
+  - write-range invalidation before every write, and `currentsector` reuse dropped after it;
+  - `DIR_FRESH` load + revalidation for the M1/M2/M4 mutations and E2 W1/W2;
+  - C-4 published start/size snapshot (E-1: refused after an uncertain publication);
+  - disarm on loss of trust (also from Kilo68k via `fl_dcache_disarm`); V0 bypass in
+    `verify()`;
+  - capacity-0 default = unchanged reference;
+  - capacity/application link guard;
+  - L2/L3/L4 deferred.
+- **Implementation and validation (6A.3, 6A.3-R1):** isolated scratch candidate.
+  - C0 is byte-identical to KILOS3/K6A1B.
+  - Host suites and sanitizers pass; ordered write traces are identical to the reference.
+  - Emulator: 11 CLEAN PASS sessions. SMALL replacement uses 2 632 directory reads (V0-128) and
+    1 032 (V1-128), against 5 896.
+  - Stack painting is compiled out (`KILO_STACK_PAINT`, off) because its physical safety was
+    not established.
+- **Hardware candidates:** C0 = K6A1B.BIN; V0-128 = K63RV0.BIN (106 308 B, CRC-32
+  `0xB4BAE9D7`); V1-128 = K63RV1.BIN (106 292 B, `0x12DB39FC`, experimental only).
+- **Stage 6A.4-A:** offline runbook and helpers. Progressive workload on the operational card,
+  no restoration, only two new binaries copied.
+- **Evidence:** `kilo68k_diag/KILO68K_STAGE6A2_6A4A_EVIDENCE_2026-12-19/`; resume
+  `KILO68K_POST_STAGE6A4A_RESUME_2026-12-20.md`.
+- **Next:** 6A.4-B physical benchmark and analysis → 6A.5 production integration → Stage 4 → 5
+  → 6B → 7.
+
+**Stage 6A.4-B – 6A.5-C (2026-12-20): physical cache benchmark, end-of-directory
+termination (E0), integration.**
+- **6A.4-B/C (hardware, owner-operated):** on the operational card, progressive workload,
+  S3 verified read-only.
+  - SMALL replacement: C0 149.14 s; cache V0-128 75.73 s; cache V1-128 39.70 s.
+  - The 6A.2-D model was accurate within 1 %.
+  - The analysis showed that full 64-sector directory-cluster scans dominated.
+- **6A.4-D (design review, host, emulator):** the "every physical slot" scan was inherited
+  from upstream fat_io_lib. The L1 rule only requires complete coverage of the live entries
+  (no early return at the first match).
+- **E0 semantics (owner-accepted):**
+  - a scan ends at the first entry with `DIR_Name[0] == 0x00`; 0xE5 continues as before;
+  - entries after the marker are not in use (invisible to lookup, collision checks, SFN tails
+    and listing);
+  - a placement that reaches the marker must find blank slots and a blank successor
+    (or the directory end), otherwise `FL_ERR_CHAIN` before any write; no write moves the
+    marker over a non-blank slot.
+- **Defensive limits:**
+  - malformed data beyond the marker is ignored, not detected, unless a placement would
+    consume it;
+  - chain defects beyond the marker cluster are no longer reached by lookups.
+
+  Write order and data, E2, the latch, L3 and verification are unchanged; the host write
+  traces are identical.
+- **6A.5-B hardware acceptance:**
+  - card S3 → S4; the session copied only `K64DE0.BIN` / `K64E0P.BIN`;
+  - instrumented K64DE0 (93 488 B, CRC-32 `0x3D437979`) against C0:
+
+    | Operation | C0 | E0 |
+    |---|---:|---:|
+    | Open | 6.7–18.6 s | 0.65–0.99 s |
+    | Save As | 37.01 s | 4.56 s |
+    | SMALL replacement ×3 | 149.14 s | 14.08 s (14.08–14.09) |
+    | LARGE replacement | 202.86 s | 69.22 s |
+
+  - per SMALL replacement 477 reads instead of 6 119, of which directory reads 5 896 → 350;
+    FAT reads fall 128 → 32 as a secondary benefit (scans no longer walk to the end of the
+    directory chain);
+  - production K64E0P (78 844 B, CRC-32 `0x9A16FE8C`, SHA-256
+    `aab1fb1c4118ac58144544c4dfd3f1fe6327c0e3d1ed8de0a514cffed23fb7ee`) passed Open,
+    verified replacement, reopen and normal exit.
+- **S4 read-only verification:**
+  - `CHECK OK`: SMALL 1 036 B `2B92E387`, LARGE 119 813 B `D14E2C71`, NEW9 1 032 B
+    `F4071B4F`;
+  - no `KILOSAVE.TMP`; 150 unrelated files unchanged.
+- **Accepted omission:** in the instrumented session, steps 14–17 (clean Ctrl-S, reopen of
+  NEW9/SMALL/LARGE) were skipped. The production session covered reopen; S4 established the
+  file contents. Clean Ctrl-S was validated in the emulator but not exercised on hardware with
+  E0. It can be included opportunistically in a future hardware test; not a blocker.
+- **6A.5-C integration:**
+  - library-only change, `FATFS_DIR_EOD` (default 0 for all sdfat clients);
+  - the Kilo68k production build uses `-DFATFS_DIR_EOD=1` for libs and kilo68k;
+  - the link guard `--require-defined=fatfs_cfg_dir_eod` (marker object `fat_config.c`)
+    refuses a library built without it; `KILO_DIR_EOD=0` builds the reference;
+  - host tests compile sdfat with EOD by default (`DIR_EOD=0` for the reference), new target
+    `test-dir-eod` / `sanitize-dir-eod`.
+- **Isolated build identities:**
+  - production = K64E0P (byte-identical);
+  - `-DKILO_PERF` = K64DE0;
+  - EOD off = KILOS3;
+  - `sdfat_menu` unchanged apart from its embedded build time.
+- **Preserved, deferred:** directory-sector cache V0-128, V1-128 (experimental) and EV0
+  (termination + V0, emulator-validated; useful for large directories, e.g. a future shell).
+  FAT-window optimization is also deferred.
+- **Evidence (scratch, private, not in the repository):** `stage6a4b/` (6A.4-B/C), `stage6a4d/`
+  (EOD candidate, emulator `kilo_6a4d`), `stage6a5a/` (candidates, runbook, hardware
+  acceptance).

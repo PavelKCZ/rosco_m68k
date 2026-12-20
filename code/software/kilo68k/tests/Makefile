@@ -124,10 +124,14 @@ build/test-docid-sanitize: $(DOCID_SOURCES) $(DOCID_HEADERS) Makefile
 # points are wrapped (-Wl,--wrap) for clearly labelled test doubles; the
 # wrappers pass through unless a case arms an injection.
 LIBSRC = ../../libs/src/sdfat/fat_io_lib
+# Stage 6A.5: the library is tested in the production configuration (FAT
+# end-of-directory termination). DIR_EOD=0 tests the full-scan reference;
+# compiler flags are not tracked, so remove build/ when switching.
+DIR_EOD ?= 1
 HOSTLIB_DEFS = -DFATFS_IS_LITTLE_ENDIAN=1 -DFATFS_INC_WRITE_SUPPORT=1 -DFATFS_INC_FORMAT_SUPPORT=1 \
 	-DFATFS_INC_TIME_DATE_SUPPORT=0 -DFATFS_INC_LFN_SUPPORT=1 -DFATFS_DIR_LIST_SUPPORT=1 \
 	-DFATFS_MAX_OPEN_FILES=16 -DFAT_BUFFER_SECTORS=8 -DFAT_BUFFERS=4 \
-	-DFAT_CLUSTER_CACHE_ENTRIES=128 -DBUILD_ROSCOM68K_SDFAT_LIB
+	-DFAT_CLUSTER_CACHE_ENTRIES=128 -DBUILD_ROSCOM68K_SDFAT_LIB -DFATFS_DIR_EOD=$(DIR_EOD)
 HOSTLIB_NAMES = fat_access fat_cache fat_filelib fat_format fat_misc fat_string fat_table fat_write
 HOSTLIB_OBJS = $(HOSTLIB_NAMES:%=build/hostlib/%.o)
 HOSTLIB_SAN_OBJS = $(HOSTLIB_NAMES:%=build/hostlib-san/%.o)
@@ -299,3 +303,17 @@ build/test-fat-exchange: test_fat_exchange.c $(HOSTLIB_OBJS) Makefile
 
 build/test-fat-exchange-sanitize: test_fat_exchange.c $(HOSTLIB_SAN_OBJS) Makefile
 	$(HOST_CC) $(XCHG_FLAGS) $(SAN) test_fat_exchange.c $(HOSTLIB_SAN_OBJS) -o $@
+
+# Stage 6A.5: FAT end-of-directory termination (expectations follow DIR_EOD)
+.PHONY: test-dir-eod sanitize-dir-eod
+test-dir-eod: build/test-dir-eod build/fixtures/fixtures.json
+	./build/test-dir-eod build/fixtures
+
+sanitize-dir-eod: build/test-dir-eod-sanitize build/fixtures/fixtures.json
+	./build/test-dir-eod-sanitize build/fixtures
+
+build/test-dir-eod: test_dir_eod.c $(HOSTLIB_OBJS) Makefile
+	$(HOST_CC) $(XCHG_FLAGS) test_dir_eod.c $(HOSTLIB_OBJS) -o $@
+
+build/test-dir-eod-sanitize: test_dir_eod.c $(HOSTLIB_SAN_OBJS) Makefile
+	$(HOST_CC) $(XCHG_FLAGS) $(SAN) test_dir_eod.c $(HOSTLIB_SAN_OBJS) -o $@

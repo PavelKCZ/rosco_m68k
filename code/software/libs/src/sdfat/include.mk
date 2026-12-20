@@ -6,7 +6,8 @@ LIBOBJECTS := $(DIR)/sdcard.o $(DIR)/sdcard_asm.o														\
 	$(DIR)/fat_io_lib/fat_access.o $(DIR)/fat_io_lib/fat_cache.o							\
 	$(DIR)/fat_io_lib/fat_filelib.o $(DIR)/fat_io_lib/fat_format.o						\
 	$(DIR)/fat_io_lib/fat_misc.o $(DIR)/fat_io_lib/fat_string.o								\
-	$(DIR)/fat_io_lib/fat_table.o $(DIR)/fat_io_lib/fat_write.o
+	$(DIR)/fat_io_lib/fat_table.o $(DIR)/fat_io_lib/fat_write.o							\
+	$(DIR)/fat_io_lib/fat_config.o
 
 #DIR := $(shell dirname $(lastword $(MAKEFILE_LIST)))
 UPPERLIB := $(shell echo $(LIB) | tr '[:lower:]' '[:upper:]')

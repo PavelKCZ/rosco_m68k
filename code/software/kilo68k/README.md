@@ -100,9 +100,19 @@ The libraries are built and installed into the ignored `code/software/libs/build
 first:
 
 ```sh
-make -C code/software/libs all install
-make -C code/software/kilo68k
+make -C code/software/libs EXTRA_CFLAGS=-DFATFS_DIR_EOD=1 all install
+make -C code/software/kilo68k EXTRA_CFLAGS=-DFATFS_DIR_EOD=1
 ```
+
+**FAT end-of-directory termination (Stage 6A.5).** The production Kilo68k requires a
+libsdfat built with `-DFATFS_DIR_EOD=1`: a directory scan ends at the first entry whose
+first byte is 0x00, as the FAT specification defines. The library default stays 0 (the
+full-scan reference) for the other sdfat clients (`sdfat_menu`, `sdfat_demo`, `updateflash`).
+The Kilo68k link references the marker symbol `fatfs_cfg_dir_eod`, so linking against a
+library built without the flag fails instead of silently producing a full-scan build.
+`make -C code/software/kilo68k KILO_DIR_EOD=0` (with a library built without the flag) builds
+the reference configuration. Compiler flags are not dependency-tracked: rebuild the library
+(`clobber`, `all`, `install`) after changing them.
 
 These commands produce the Clean Source Build image (see "Build
 reproducibility" below), not the historical KM23R3. The library rules recreate
@@ -131,7 +141,11 @@ make -C code/software/kilo68k/tests test-diagnostics sanitize-diagnostics
 make -C code/software/kilo68k/tests test-rxfix3 sanitize-rxfix3
 make -C code/software/kilo68k/tests test-fileio sanitize-fileio
 make -C code/software/kilo68k/tests test-open sanitize-open
+make -C code/software/kilo68k/tests test-dir-eod sanitize-dir-eod
 ```
+
+The library-based host tests compile sdfat with `FATFS_DIR_EOD=1` by default;
+`DIR_EOD=0` tests the reference (remove `tests/build/` when switching).
 
 `test-fileio` checks the loading core against a mocked SD/FAT layer.
 `test-open` runs the real `kmain`, terminal, editor, Open and file layers

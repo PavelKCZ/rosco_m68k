@@ -175,6 +175,10 @@ void    fatfs_cleanup_failure_reset(void);
 int     fatfs_dir_sector(struct fatfs *fs, uint32 cluster, uint32 offset);
 // Number of valid 32-byte slots in that sector (FAT16 root: declared entry count)
 int     fatfs_dir_slots(struct fatfs *fs, uint32 cluster, uint32 offset);
+// Stage 6A.4-D: slots of that sector (already in currentsector) that precede
+// the end-of-directory marker; *end = 1 if the marker is in this sector. With
+// FATFS_DIR_EOD == 0 identical to fatfs_dir_slots (and *end stays 0).
+int     fatfs_dir_live_slots(struct fatfs *fs, uint32 cluster, uint32 offset, int *end);
 // FAT-DIRGROW: cluster at chain index 'idx' of the directory chain starting at
 // 'start' through the same checked walk (cycle and link checks): 1 = found,
 // 0 = the chain ends before idx, -1 = error recorded in the I/O error count

@@ -18,6 +18,15 @@ endif
 
 include $(ROSCO_M68K_DIR)/code/software/software.mk
 
+# Stage 6A.5: the production Kilo68k requires a libsdfat built with
+# -DFATFS_DIR_EOD=1 (FAT end-of-directory termination). The link fails against
+# a library built without it instead of silently using the full-scan
+# reference. KILO_DIR_EOD=0 builds the reference configuration.
+KILO_DIR_EOD ?= 1
+ifeq ($(KILO_DIR_EOD),1)
+EXTRA_LDFLAGS += --require-defined=fatfs_cfg_dir_eod
+endif
+
 # Existing libm provides __errno used by libtermios. libsdfat provides the
 # read-only Open path (fileio.c); software.mk appends -lprintf -lcstdlib ...
 EXTRA_LIBS = -ltermios -lm -lsdfat

@@ -360,6 +360,28 @@ int fatfs_dir_slots(struct fatfs *fs, uint32 cluster, uint32 offset)
     }
     return FAT_DIR_ENTRIES_PER_SECTOR;
 }
+//-----------------------------------------------------------------------------
+// fatfs_dir_live_slots: Stage 6A.4-D (FATFS_DIR_EOD). DIR_Name[0] == 0x00 marks
+// the end of the allocated entries: this slot and every following slot of the
+// directory are free and are not examined.
+//-----------------------------------------------------------------------------
+int fatfs_dir_live_slots(struct fatfs *fs, uint32 cluster, uint32 offset, int *end)
+{
+    int n = fatfs_dir_slots(fs, cluster, offset);
+#if FATFS_DIR_EOD
+    int i;
+
+    for (i = 0; i < n; i++)
+        if (fs->currentsector.sector[FAT_DIR_ENTRY_SIZE * i] == FILE_HEADER_BLANK)
+        {
+            *end = 1;
+            return i;
+        }
+#else
+    (void)end;
+#endif
+    return n;
+}
 
 int fatfs_dir_sector(struct fatfs *fs, uint32 cluster, uint32 offset)
 {
@@ -473,6 +495,7 @@ int fatfs_lookup_entry(struct fatfs *fs, uint32 Cluster, const char *name, int p
     uint32 io = fatfs_io_error_count();
     uint32 x;
     int item, slots;
+    int end = 0;
     int matches = 0;
     int folds = 0;
     int first_legacy = 0;
@@ -499,8 +522,9 @@ int fatfs_lookup_entry(struct fatfs *fs, uint32 Cluster, const char *name, int p
     FATFS_PERF_INC(lookups);
     FATFS_PERF_INC(lookup_passes);
 
-    // Pass 1: every physical slot of the directory
-    for (x = 0; ; x++)
+    // Pass 1: every physical slot of the directory (Stage 6A.4-D, FATFS_DIR_EOD:
+    // every slot before the end-of-directory marker)
+    for (x = 0; !end; x++)
     {
         if (!fatfs_dir_sector(fs, Cluster, x))
         {
@@ -512,7 +536,7 @@ int fatfs_lookup_entry(struct fatfs *fs, uint32 Cluster, const char *name, int p
             break;
         }
 
-        slots = fatfs_dir_slots(fs, Cluster, x);
+        slots = fatfs_dir_live_slots(fs, Cluster, x, &end);
         for (item = 0; item < slots; item++)
         {
             STRUCT_PACKED_VOLATILE struct fat_dir_entry *e =
@@ -570,7 +594,8 @@ int fatfs_lookup_entry(struct fatfs *fs, uint32 Cluster, const char *name, int p
     // Pass 2: the matched short name must be unique (mutations address the
     // entry by its short name)
     FATFS_PERF_INC(lookup_passes);
-    for (x = 0; ; x++)
+    end = 0;
+    for (x = 0; !end; x++)
     {
         if (!fatfs_dir_sector(fs, Cluster, x))
         {
@@ -582,7 +607,7 @@ int fatfs_lookup_entry(struct fatfs *fs, uint32 Cluster, const char *name, int p
             break;
         }
 
-        slots = fatfs_dir_slots(fs, Cluster, x);
+        slots = fatfs_dir_live_slots(fs, Cluster, x, &end);
         for (item = 0; item < slots; item++)
         {
             STRUCT_PACKED_VOLATILE struct fat_dir_entry *e =
@@ -665,13 +690,14 @@ int fatfs_sfn_occupancy(struct fatfs *fs, uint32 Cluster, const char *basis, int
     uint32 io = fatfs_io_error_count();
     uint32 x;
     int item, slots, w;
+    int end = 0;
     char basis_disp[13];
     int basis_disp_ok = fatfs_sfn_display((const unsigned char *)basis, basis_disp);
 
     *raw_used = 0;
     fatfs_lfn_cache_init(&lfn, 1);
 
-    for (x = 0; ; x++)
+    for (x = 0; !end; x++)
     {
         if (!fatfs_dir_sector(fs, Cluster, x))
         {
@@ -680,7 +706,7 @@ int fatfs_sfn_occupancy(struct fatfs *fs, uint32 Cluster, const char *basis, int
             break;
         }
 
-        slots = fatfs_dir_slots(fs, Cluster, x);
+        slots = fatfs_dir_live_slots(fs, Cluster, x, &end);
         for (item = 0; item < slots; item++)
         {
             STRUCT_PACKED_VOLATILE struct fat_dir_entry *e =
@@ -1679,8 +1705,17 @@ int fatfs_list_directory_next(struct fatfs *fs, struct fs_dir_list_status *dirls
         // If data read OK
         if (fatfs_dir_sector(fs, dirls->cluster, dirls->sector))
         {
+#if FATFS_DIR_EOD
+            // Stage 6A.4-D: slots before the end-of-directory marker only
+            int end = 0;
+            int live = fatfs_dir_live_slots(fs, dirls->cluster, dirls->sector, &end);
+
+            // Maximum of 16 directory entries
+            for (item = dirls->offset; item < live; item++)
+#else
             // Maximum of 16 directory entries
             for (item = dirls->offset; item < fatfs_dir_slots(fs, dirls->cluster, dirls->sector); item++)
+#endif
             {
                 // Increase directory offset
                 recordoffset = FAT_DIR_ENTRY_SIZE * item;
@@ -1785,6 +1820,15 @@ int fatfs_list_directory_next(struct fatfs *fs, struct fs_dir_list_status *dirls
                     return 1;
                 }
             }// end of for
+
+#if FATFS_DIR_EOD
+            // Stage 6A.4-D: the marker ends the listing (offset stays on it)
+            if (end)
+            {
+                dirls->offset = (uint8)live;
+                break;
+            }
+#endif
 
             // If reached end of the dir move onto next sector
             dirls->sector++;
