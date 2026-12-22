@@ -25,8 +25,10 @@
 /* Exact upper bound of one rendered frame for this layout and the status
  * format, for any capacity <= EDITOR_MAX_CAPACITY. O2: row 25 may carry up
  * to EDITOR_MESSAGE_MAX characters instead of the fixed 58-character
- * warning (+21 bytes: 2264 -> 2285). */
-#define EDITOR_FRAME_BOUND 2285U
+ * warning (+21 bytes: 2264 -> 2285). Stage 4C: selection highlighting adds
+ * at most 9 bytes per text row (SGR 7, SGR 0, the line-break cell):
+ * 2285 + 23 * 9 = 2492. */
+#define EDITOR_FRAME_BOUND 2492U
 /* Maximum characters on row 25 (column 80 of the last row is never written,
  * so the terminal cannot scroll). */
 #define EDITOR_MESSAGE_MAX 79U
@@ -70,10 +72,24 @@ struct editor {
      * message_cursor 1..80 puts the cursor on row 25; 0 keeps it in the
      * document. The strings are owned by the caller. */
     uint8_t message_cursor;
+    /* Stage 4 EDIT-BLOCK: 1 while a selection is active. The selection is
+     * the logical range between the anchor and the cursor offset
+     * (line_start + cx), in either order. While it is active the document
+     * text never changes: every content change either consumes the
+     * selection (range delete) or cancels it first, so the cached anchor
+     * line data below stays valid without adjustment. */
+    uint8_t sel_active;
     const char *message;
     /* FIO-SAVE I3: document state shown on row 25 when no message is set
      * (NULL = an unnamed document that was never opened or saved). */
     const struct editor_doc_state *doc;
+    /* Stage 4 EDIT-BLOCK: anchor offset, its line and column, and the start
+     * and length of that line (meaningful only while sel_active). */
+    uint32_t anchor_off, anchor_line, anchor_col;
+    uint32_t anchor_line_start, anchor_line_length;
+    /* Stage 4C: incremented on every content change (editing keys, block
+     * operations, editor_load); lets the renderer detect a changed text. */
+    uint32_t edits;
 };
 
 /* 0 on success; -1 for NULL storage or capacity outside 1..MAX. */
@@ -95,7 +111,16 @@ void editor_set_message(struct editor *e, const char *message, uint8_t cursor);
  * " - WRITES BLOCKED  ^O open  ^Q quit". A long name keeps its tail behind
  * "...". */
 void editor_set_doc_state(struct editor *e, const struct editor_doc_state *doc);
+/* Full frame, or (Stage 4C) a partial frame with only the changed rows
+ * while a selection is shown or was just removed, when the document
+ * (edits), view (rowoff, coloff) and the rows on the terminal are those of
+ * the previous frame. Selected text is drawn in reverse video (SGR 7, reset
+ * by SGR 0 within the row); a selected line break as a reverse space in the
+ * cell after the line when visible; row 24 shows "SEL <n> B". */
 int editor_render(const struct editor *e);
+/* Stage 4C: the terminal no longer shows the last editor frame (a modal
+ * screen or other output was written); the next editor_render is full. */
+void editor_render_invalidate(void);
 /* FIO-SAVE I3: rewrite row 25 only with text (at most EDITOR_MESSAGE_MAX
  * printable characters), then put the cursor back at its document position.
  * At most EDITOR_STATUS_ROW_BOUND bytes; used for storage progress, where a
@@ -132,5 +157,53 @@ int editor_set_view(struct editor *e, uint32_t rowoff, uint32_t coloff);
 /* Full O(length) consistency check of every cached field and every byte.
  * 0 = consistent. Intended for tests and diagnostics, not per keystroke. */
 int editor_check(const struct editor *e);
+
+/* Stage 4 EDIT-BLOCK core. The selection is cleared by editor_init and
+ * editor_load (a successful Open). All functions return -1 for an invalid
+ * state or an RX service failure (fatal, as for editor_key).
+ *
+ * editor_key with an active selection: movement keys (including
+ * KEY_PAGE_UP/KEY_PAGE_DOWN) extend or reduce it; Backspace and Delete
+ * delete the selected range (an empty selection is only cancelled);
+ * printable keys and Enter cancel the selection and then insert at the
+ * cursor (never replacing the selected text). */
+
+/* O(1) scalar invariants (including the anchor): 0 valid, -1 invalid. */
+int editor_check_state(const struct editor *e);
+/* Begin a selection anchored at the cursor. Ignored (0) while a selection is
+ * already active (no re-anchoring); 1 when started. */
+int editor_select_begin(struct editor *e);
+/* Cancel the selection: 1 if one was active, 0 otherwise. */
+int editor_select_cancel(struct editor *e);
+/* Select the whole document: anchor at offset 0, cursor at the end of the
+ * document (view scrolled to keep it visible). Replaces any existing
+ * selection. 1 on success. */
+int editor_select_all(struct editor *e);
+/* 1 and the range [*start, *start + *length) if a selection is active
+ * (length may be 0); 0 and an empty range otherwise. */
+int editor_selection(const struct editor *e, uint32_t *start, uint32_t *length);
+/* Number of line separators inside the active selection (0 without one);
+ * O(1): the line distance between anchor and cursor. */
+uint32_t editor_selection_lf_count(const struct editor *e);
+/* Offset of the last line separator inside the active selection, relative
+ * to the selection start; only meaningful when the LF count is non-zero. */
+uint32_t editor_selection_last_lf(const struct editor *e);
+/* Copy count logical bytes from offset to out, servicing RX after every
+ * 16 copied bytes while the copy continues. The range must lie inside the
+ * document. 0 success, -1 range error or RX failure (out is then partial). */
+int editor_copy_range(const struct editor *e, uint32_t offset, uint32_t count, char *out);
+/* Delete the selected range and cancel the selection; the cursor moves to
+ * the start of the range. An empty selection is only cancelled. dirty is
+ * set when at least one byte was deleted. 1 changed, 0 no selection. */
+int editor_delete_selection(struct editor *e);
+/* Insert count bytes (0x20..0x7E or '\n') at the cursor as one operation;
+ * the cursor ends after the inserted text. Refusal without any change other
+ * than the diagnostic (EDITOR_DIAG_DOCUMENT_FULL) when count exceeds the
+ * free capacity: returns EDITOR_INSERT_FULL. -1 for an invalid byte (the
+ * document is unchanged), invalid state or RX failure. On success an active
+ * selection is cancelled, dirty is set if count > 0, and 1 is returned
+ * (0 for count == 0, nothing changes). */
+#define EDITOR_INSERT_FULL 2
+int editor_insert_block(struct editor *e, const char *data, uint32_t count);
 
 #endif

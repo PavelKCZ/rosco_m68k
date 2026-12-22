@@ -11,7 +11,7 @@
  * time lies before perf_op_begin() and is never measured.
  *
  * The instrumentation performs no card access of its own, except in the
- * explicit read-only microbenchmarks (Ctrl-B).
+ * explicit read-only microbenchmarks (Ctrl-Y; Ctrl-B before Stage 4C).
  */
 #include <stddef.h>
 #include <string.h>

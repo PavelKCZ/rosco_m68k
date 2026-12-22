@@ -1,5 +1,9 @@
 # Kilo68k — 128 KiB gap-buffer editor with read-only SD file Open (hardware-validated)
 
+**Current status (2026-12-22):** Stage 4 EDIT-BLOCK added block selection and an internal
+clipboard (below); the authoritative status is `docs/KILO68K_CURRENT_CHECKPOINT.md`. This
+README is reviewed in full in Stage 7; parts of it still describe earlier stages.
+
 **Status as of 2026-12-01: M2.3 FINAL + read-only file Open (FIO0–FIO-O4).**
 - The M2.3 editor is validated on a real rosco_m68k with an MC68010 CPU
   (reference image KM23R3, see below).
@@ -21,8 +25,11 @@ The sections under the heading "History of earlier stages" describe older models
 A standalone MC68010 application derived from the Kilo editor (antirez), without
 curses. It edits one document in RAM over a serial terminal (ANSI/VT100).
 - A text file can be **opened read-only** from the SD card (Ctrl-O).
-- **Save is not implemented**, and neither are write, truncate, rename or delete.
-  Ctrl+Q exits immediately and discards the text.
+- Save As (Ctrl-W) and verified replacement of the named file (Ctrl-S) exist since the
+  FIO-SAVE work and Stage 3 (see `docs/KILO68K_CURRENT_CHECKPOINT.md`; this README
+  describes them fully in Stage 7). Rename, truncate and delete are not implemented.
+- Ctrl+Q exits; with unsaved changes it first asks
+  `Unsaved changes. Discard them and quit? (y/n)`.
 - There is no search, no syntax highlighting and no heap.
 
 ## Features and keys
@@ -35,19 +42,59 @@ curses. It edits one document in RAM over a serial terminal (ANSI/VT100).
 | Delete | CSI `3~` | delete to the right; at the end of a line, join with the next line |
 | Arrows | CSI/SS3 `A/B/C/D` | Up/Down without a preferred column (cx is clamped); Left/Right only within the line |
 | Home / End | CSI/SS3 `H/F`, CSI `1~`/`7~`, `4~`/`8~` | start / end of the current line |
+| PgUp / PgDn | CSI `5~` / `6~` | move 23 rows up / down |
+| Ctrl+B | 0x02 | start a selection (see "Block selection and clipboard") |
+| Ctrl+A | 0x01 | select the whole document |
+| Ctrl+C / Ctrl+X / Ctrl+V | 0x03 / 0x18 / 0x16 | copy / cut the selection, paste the internal clipboard |
+| Esc | 0x1B alone | cancel the selection |
 | Ctrl+O | 0x0F | open a file read-only from the SD card (see below) |
-| Ctrl+Q | 0x11 | exit immediately; the text is discarded |
+| Ctrl+Q | 0x11 | exit; with unsaved changes asks `Discard them and quit? (y/n)` first |
 
 Screen 80×25: rows 1–23 show the document (minimal vertical and horizontal
 viewport scrolling), row 24 is the status
 `Row cy+1/lines Col cx/length Used bytes/capacity | READY` or `| DOCUMENT FULL`,
 row 25 shows one of the following, in order of priority:
 1. a prompt or command result (at most 79 characters);
-2. after a successful Open, `FILE <path> [(MODIFIED)] - Ctrl-Q discards`;
-3. otherwise the warning `RAM ONLY - Ctrl-Q exits immediately and discards all text.`
+2. for a named document, `FILE <path> [(MODIFIED)|(SAVED)] - ^W save as  ^O open  ^Q quit`;
+3. otherwise `NEW TEXT [(NOT SAVED)] - ^W save as  ^O open  ^Q quit`.
 
-Without an Open, every frame is byte-identical to M2.3.
+(After an uncertain save the hint reads `WRITES BLOCKED` instead of `^W save as`.)
+While a selection is active the status row also shows `| SEL n B` and selected text is
+in reverse video (see "Block selection and clipboard").
 Lines longer than 80 characters are shown only within the visible column window.
+
+The Save, Save As and help keys (Ctrl+S, Ctrl+W, F1/Ctrl+G) are listed on the built-in help
+screen; this README describes them fully in Stage 7.
+
+## Block selection and clipboard (Stage 4)
+
+- **Selecting:** Ctrl+B anchors a selection at the cursor; the cursor keys (arrows,
+  Home/End, PgUp/PgDn) extend it forwards or backwards, across lines. Ctrl+B while a
+  selection is active is ignored. Ctrl+A selects the whole document (cursor at the end).
+  Selected text is shown in reverse video; a selected line break is a reverse space when
+  that cell is visible. The status row shows `| SEL n B`.
+- **Cancel:** Esc alone (recognised after about 0.1 s without a following byte). Esc
+  without a selection does nothing.
+- **Copy (Ctrl+C) / Cut (Ctrl+X):** `COPIED n B` / `CUT n B`; the selection ends. An
+  empty selection gives `NOTHING SELECTED` and keeps the selection and the clipboard.
+- **Paste (Ctrl+V):** inserts the clipboard at the cursor (`PASTED n B`) and ends any
+  selection. All or nothing: if the text does not fit, `PASTE REFUSED: DOCUMENT FULL`
+  and nothing changes. An empty clipboard gives `CLIPBOARD EMPTY`.
+- **Delete / Backspace** delete the selected text. Typing or Enter ends the selection and
+  inserts normally; it does not replace the selected text.
+- **Clipboard:** one internal 128 KiB RAM buffer on the rosco, independent of the PC
+  clipboard. Ctrl+C/Ctrl+X/Ctrl+V use only this buffer; nothing is exchanged with the PC.
+  It survives Open and is lost at exit.
+- **Terminal-side paste** (the terminal program's own paste, e.g. Tera Term's menu or
+  mouse paste) is different: the terminal sends the PC text as ordinary keystrokes, which
+  are inserted like typing (printable ASCII and Enter only), subject to the serial limits
+  (no flow control) and without touching the internal clipboard.
+- A selection survives Help, Save, Save As and a cancelled or failed Open; a successful
+  Open ends it. The text never changes while a selection is active.
+- While a selection is active, only the screen rows that changed are resent; other
+  changes redraw the full frame as before.
+- Terminal: Ctrl+C and Ctrl+V must reach the board as bytes 0x03 and 0x16 (true for the
+  tested Tera Term setup).
 
 ## Gap buffer and capacity
 
@@ -74,7 +121,10 @@ The application uses **libtermios 1.0** (`code/software/libs/src/termios/`,
 unchanged): raw mode, VMIN/VTIME, reads and writes through `rosco_termios_*`.
 The firmware reads the DUART by polling (no RX interrupt). The editor processes
 input in batches of at most 64 bytes; after a batch with a change, the whole frame
-(≤ 2285 B, `EDITOR_FRAME_BOUND`) is assembled in memory and sent. Bytes received meanwhile are stored in
+(≤ 2492 B, `EDITOR_FRAME_BOUND`, including the selection attributes) is assembled in
+memory. Without a selection it is always sent in full; while a selection is active only
+the rows whose bytes changed are sent, unless the text, the view or the screen (prompt,
+help) changed, which sends the full frame. Bytes received meanwhile are stored in
 a 512 B software FIFO (`terminal_service_rx`, at most 16 reads per service); while
 the frame is being sent, RX is serviced after every byte. A FIFO overflow is fatal:
 the application exits with `Kilo68k: error; RAM text discarded`. No flow control
@@ -100,9 +150,15 @@ The libraries are built and installed into the ignored `code/software/libs/build
 first:
 
 ```sh
-make -C code/software/libs EXTRA_CFLAGS=-DFATFS_DIR_EOD=1 all install
-make -C code/software/kilo68k EXTRA_CFLAGS=-DFATFS_DIR_EOD=1
+make -C code/software/libs EXTRA_CFLAGS="-g -O2 -DFATFS_DIR_EOD=1" all install
+make -C code/software/kilo68k EXTRA_CFLAGS="-g -O2 -DFATFS_DIR_EOD=1"
 ```
+
+In `code/software/libs/Makefile`, `-g -O2` is only the default value of `EXTRA_CFLAGS`, so
+the library command must repeat it: `EXTRA_CFLAGS=-DFATFS_DIR_EOD=1` alone builds
+unoptimised libraries and a larger image (91 840 B instead of the production 78 844 B at
+`f3a4a04`). The application already compiles with `-g -O2`; the production builds pass the
+same `EXTRA_CFLAGS` to both.
 
 **FAT end-of-directory termination (Stage 6A.5).** The production Kilo68k requires a
 libsdfat built with `-DFATFS_DIR_EOD=1`: a directory scan ends at the first entry whose
@@ -142,6 +198,9 @@ make -C code/software/kilo68k/tests test-rxfix3 sanitize-rxfix3
 make -C code/software/kilo68k/tests test-fileio sanitize-fileio
 make -C code/software/kilo68k/tests test-open sanitize-open
 make -C code/software/kilo68k/tests test-dir-eod sanitize-dir-eod
+make -C code/software/kilo68k/tests test-block sanitize-block
+make -C code/software/kilo68k/tests test-block-keys sanitize-block-keys
+make -C code/software/kilo68k/tests test-block-ui sanitize-block-ui
 ```
 
 The library-based host tests compile sdfat with `FATFS_DIR_EOD=1` by default;
@@ -273,7 +332,7 @@ validation (H3-C1–C10, DIAG1, CAP128) applies only to KM23R3.
 
 ## Known limitations
 
-- No Save (and no write, truncate, rename or delete): Ctrl+Q discards the text.
+- No rename, truncate or delete. Save is not transactional and not power-loss safe.
 - Open accepts only printable ASCII and LF/CRLF/CR text up to 131 072 B. It
   blocks the editor (about 11 s for 128 KiB) and discards keys typed meanwhile.
 - After Open, input is ignored until about 0.1 s of line silence.
@@ -284,7 +343,15 @@ validation (H3-C1–C10, DIAG1, CAP128) applies only to KM23R3.
   maximum throughput nor a direct DUART overrun has been measured.
 - Large gap moves take seconds (measured on the host: 131072 B ≈ 5.2 s until the
   frame is shown); input is buffered in the FIFO meanwhile.
-- Navigation without PgUp/PgDn and without jumping to the start/end of the document.
+- No jump to the start/end of the document and no word navigation (PgUp/PgDn exist
+  since Stage 4).
+- Large block operations take seconds and block the editor; there is no undo.
+  Hardware (MC68010 10 MHz, `/BENCH6A/LARGE.TXT`, 119 813 B, owner's manual stopwatch
+  observation, not instrumented): Copy ≈ 4 s, Cut ≈ 3 s, Paste ≈ 4 s. The emulator's
+  separate full-capacity test (131 072 B) took Copy ≈ 3.9 s, Cut ≈ 3.4 s, Paste ≈ 5.4 s
+  of emulated time; the two are different workloads and not directly comparable.
+- Ordinary cursor movement redraws the full frame; selection movement (partial redraw)
+  feels noticeably more responsive on the hardware.
 - The document content cannot be checked with a checksum inside the editor.
 
 ---

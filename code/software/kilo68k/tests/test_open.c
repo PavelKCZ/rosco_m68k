@@ -378,7 +378,7 @@ static void test_decoding(void) {
     assert(terminal_read_key(&k) == 1 && k == KEY_OPEN);
     assert(terminal_read_key(&k) == 1 && k == KEY_CLEAR);
     assert(terminal_read_key(&k) == 0);                 /* other controls stay ignored */
-    assert(terminal_read_key(&k) == 0);
+    assert(terminal_read_key(&k) == 1 && k == KEY_PASTE); /* Stage 4C: Ctrl-V */
     assert(terminal_read_key(&k) == 1 && k == KEY_QUIT);
     assert(terminal_close(0) == 0);
     /* Escape pending: only after a lone ESC, cleared by the timeout. */

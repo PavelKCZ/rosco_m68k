@@ -98,6 +98,17 @@ static int move_gap(struct editor *e, uint32_t pos) {
     return 0;
 }
 
+/* Stage 4: scalar anchor invariants (O(1)), only while a selection is active. */
+static int anchor_valid(const struct editor *e, uint32_t length) {
+    if (!e->sel_active) return 1;
+    return e->sel_active == 1 && e->anchor_line < e->line_count &&
+        e->anchor_line_start <= length && e->anchor_line_start >= e->anchor_line &&
+        (e->anchor_line || !e->anchor_line_start) &&
+        e->anchor_line_length <= length - e->anchor_line_start &&
+        e->anchor_col <= e->anchor_line_length &&
+        e->anchor_off == e->anchor_line_start + e->anchor_col;
+}
+
 /* Scalar invariants only (O(1)); editor_check verifies the text. */
 static int state_valid(const struct editor *e) {
     uint32_t length;
@@ -113,7 +124,8 @@ static int state_valid(const struct editor *e) {
         e->line_length <= length - e->line_start && e->cx <= e->line_length &&
         e->coloff <= e->cx && e->cx - e->coloff < EDITOR_COLS &&
         e->rowoff <= e->cy && e->cy - e->rowoff < EDITOR_TEXT_ROWS &&
-        e->top_start <= e->line_start && e->diagnostic <= EDITOR_DIAG_DOCUMENT_FULL;
+        e->top_start <= e->line_start && e->diagnostic <= EDITOR_DIAG_DOCUMENT_FULL &&
+        anchor_valid(e, length);
 }
 
 static void reset_state(struct editor *e) {
@@ -121,6 +133,9 @@ static void reset_state(struct editor *e) {
     e->line_start = e->top_start = 0;
     e->diagnostic = EDITOR_DIAG_READY;
     e->dirty = 0;
+    e->sel_active = 0;
+    e->anchor_off = e->anchor_line = e->anchor_col = 0;
+    e->anchor_line_start = e->anchor_line_length = 0;
 }
 
 int editor_init(struct editor *e, char *storage, uint32_t capacity) {
@@ -135,6 +150,8 @@ int editor_init(struct editor *e, char *storage, uint32_t capacity) {
     e->message_cursor = 0;
     e->message = NULL;
     e->doc = NULL;
+    e->edits = 0;
+    editor_render_invalidate();
     return 0;
 }
 
@@ -191,8 +208,16 @@ static int update_offsets(struct editor *e) {
     else if (e->cy - rowoff >= EDITOR_TEXT_ROWS) rowoff = e->cy - EDITOR_TEXT_ROWS + 1U;
     if (rowoff == e->cy) top = e->line_start;
     else if (rowoff > e->rowoff) {
-        if (terminal_service_rx() < 0 ||
-            next_lines(e, e->top_start, rowoff - e->rowoff, &top) < 0) return -1;
+        if (terminal_service_rx() < 0) return -1;
+        /* Stage 4: after a block insertion or a jump the view may move by a
+         * whole screen or more; then walk back at most EDITOR_TEXT_ROWS - 1
+         * lines from the cursor line instead of forward over everything
+         * between the old and the new top. Single-key edits and movement
+         * never scroll by EDITOR_TEXT_ROWS lines, so their path is
+         * unchanged. */
+        if (rowoff - e->rowoff >= EDITOR_TEXT_ROWS) {
+            if (previous_lines(e, e->line_start, e->cy - rowoff, &top) < 0) return -1;
+        } else if (next_lines(e, e->top_start, rowoff - e->rowoff, &top) < 0) return -1;
     }
     e->rowoff = rowoff;
     e->top_start = top;
@@ -289,16 +314,70 @@ static int move_down(struct editor *e) {
     return 1;
 }
 
+/* Stage 4: PgUp/PgDn move the cursor and the view by EDITOR_TEXT_ROWS
+ * lines (clamped at the document ends; the view never scrolls past the last
+ * full screen when paging down). The column is clamped only against the
+ * final line. At most EDITOR_TEXT_ROWS one-line scans plus the
+ * recomputation of top_start (at most EDITOR_TEXT_ROWS - 1 lines back), all
+ * RX-serviced. 1 if anything moved, 0 at the document end/start. */
+static int page(struct editor *e, int down) {
+    uint32_t rowoff, cx = e->cx, steps;
+    if (down) {
+        uint32_t last = e->line_count - 1U;
+        uint32_t max_rowoff = e->line_count > EDITOR_TEXT_ROWS ?
+            e->line_count - EDITOR_TEXT_ROWS : 0;
+        if (e->cy == last) return 0;
+        steps = last - e->cy < EDITOR_TEXT_ROWS ? last - e->cy : EDITOR_TEXT_ROWS;
+        rowoff = e->rowoff + EDITOR_TEXT_ROWS;
+        if (rowoff > max_rowoff) rowoff = max_rowoff;
+        if (rowoff < e->rowoff) rowoff = e->rowoff;
+    } else {
+        if (e->cy == 0) return 0;
+        steps = e->cy < EDITOR_TEXT_ROWS ? e->cy : EDITOR_TEXT_ROWS;
+        rowoff = e->rowoff >= EDITOR_TEXT_ROWS ? e->rowoff - EDITOR_TEXT_ROWS : 0;
+    }
+    while (steps--) {
+        if ((down ? move_down(e) : move_up(e)) < 0) return -1;
+    }
+    /* move_up/move_down clamp cx per line; restore the original column,
+     * clamped against the final line only. */
+    e->cx = cx > e->line_length ? e->line_length : cx;
+    if (e->cy < rowoff) rowoff = e->cy;
+    else if (e->cy - rowoff >= EDITOR_TEXT_ROWS) rowoff = e->cy - EDITOR_TEXT_ROWS + 1U;
+    if (previous_lines(e, e->line_start, e->cy - rowoff, &e->top_start) < 0) return -1;
+    e->rowoff = rowoff;
+    return 1;
+}
+
+static void cancel_selection(struct editor *e) {
+    e->sel_active = 0;
+    e->anchor_off = e->anchor_line = e->anchor_col = 0;
+    e->anchor_line_start = e->anchor_line_length = 0;
+}
+
 int editor_key(struct editor *e, int key) {
-    int changed = 0, modified = 0;
+    int changed = 0, modified = 0, cancelled = 0;
     if (!state_valid(e)) return -1;
+    if (e->sel_active) {
+        /* Stage 4 (D4): Backspace/Delete delete the selection. */
+        if (key == KEY_BACKSPACE || key == KEY_DELETE) return editor_delete_selection(e);
+        /* Stage 4 (D2): typing and Enter cancel it, then insert normally. */
+        if (key == KEY_ENTER || (key >= 32 && key <= 126)) {
+            cancel_selection(e);
+            cancelled = 1;
+        }
+    }
     if (key == KEY_ENTER) {
         /* A rejection only changes the diagnostic (1 if it changed). */
-        if (editor_length(e) == e->capacity) return split_line(e);
+        if (editor_length(e) == e->capacity) {
+            changed = split_line(e);
+            return changed < 0 ? -1 : (changed || cancelled);
+        }
         changed = split_line(e);
         modified = 1;
     } else if (key >= 32 && key <= 126) {
-        if (editor_length(e) == e->capacity) return reject(e, EDITOR_DIAG_DOCUMENT_FULL);
+        if (editor_length(e) == e->capacity)
+            return reject(e, EDITOR_DIAG_DOCUMENT_FULL) || cancelled;
         changed = insert_byte(e, (char)key);
         modified = 1;
     } else {
@@ -340,13 +419,20 @@ int editor_key(struct editor *e, int key) {
             --e->line_length;
             changed = modified = 1;
             break;
+        case KEY_PAGE_UP:
+        case KEY_PAGE_DOWN:
+            changed = page(e, key == KEY_PAGE_DOWN);
+            break;
         default: break;
         }
     }
     if (changed < 0) return -1;
     /* Any actual document or cursor change clears the diagnostic. */
     if (changed) {
-        if (modified) e->dirty = 1;
+        if (modified) {
+            e->dirty = 1;
+            ++e->edits;
+        }
         e->diagnostic = EDITOR_DIAG_READY;
         if (update_offsets(e) < 0) return -1;
     }
@@ -368,6 +454,7 @@ int editor_load(struct editor *e, const char *data, uint32_t length) {
     e->line_count = lines;
     e->line_length = eol;
     reset_state(e);
+    ++e->edits;
     return 0;
 }
 
@@ -426,7 +513,204 @@ int editor_check(const struct editor *e) {
         byte_at(e, e->line_start + e->line_length) != '\n') return -1;
     for (i = 0; i < e->line_length; ++i)
         if (byte_at(e, e->line_start + i) == '\n') return -1;
+    if (e->sel_active) {
+        /* Stage 4: the anchor line data must describe the current text. */
+        uint32_t line = 0, s = 0;
+        for (i = 0; i < length && line < e->anchor_line; ++i)
+            if (byte_at(e, i) == '\n') { ++line; s = i + 1U; }
+        if (line != e->anchor_line || s != e->anchor_line_start) return -1;
+        if (s + e->anchor_line_length != length &&
+            byte_at(e, s + e->anchor_line_length) != '\n') return -1;
+        for (i = 0; i < e->anchor_line_length; ++i)
+            if (byte_at(e, s + i) == '\n') return -1;
+    }
     return 0;
+}
+
+/* ---- Stage 4 EDIT-BLOCK core ---- */
+
+static uint32_t cursor_offset(const struct editor *e) { return e->line_start + e->cx; }
+
+int editor_check_state(const struct editor *e) { return state_valid(e) ? 0 : -1; }
+
+int editor_select_begin(struct editor *e) {
+    if (!state_valid(e)) return -1;
+    if (e->sel_active) return 0;            /* D1: never re-anchor */
+    e->anchor_off = cursor_offset(e);
+    e->anchor_line = e->cy;
+    e->anchor_col = e->cx;
+    e->anchor_line_start = e->line_start;
+    e->anchor_line_length = e->line_length;
+    e->sel_active = 1;
+    return 1;
+}
+
+int editor_select_cancel(struct editor *e) {
+    if (!state_valid(e)) return -1;
+    if (!e->sel_active) return 0;
+    cancel_selection(e);
+    return 1;
+}
+
+int editor_select_all(struct editor *e) {
+    uint32_t length, first_end, last_start;
+    if (!state_valid(e)) return -1;
+    length = editor_length(e);
+    /* Two one-line scans (first and last line), both RX-serviced. */
+    if (find_eol(e, 0, &first_end) < 0 || terminal_service_rx() < 0 ||
+        find_bol(e, length, &last_start) < 0) return -1;
+    e->anchor_off = 0;
+    e->anchor_line = 0;
+    e->anchor_col = 0;
+    e->anchor_line_start = 0;
+    e->anchor_line_length = first_end;
+    e->sel_active = 1;
+    e->cy = e->line_count - 1U;
+    e->line_start = last_start;
+    e->line_length = length - last_start;
+    e->cx = e->line_length;
+    /* The cursor only moves down: rowoff/top_start stay valid until
+     * update_offsets scrolls (backwards from the last line if far). */
+    if (update_offsets(e) < 0) return -1;
+    return 1;
+}
+
+int editor_selection(const struct editor *e, uint32_t *start, uint32_t *length) {
+    uint32_t cur;
+    if (!e->sel_active) { *start = *length = 0; return 0; }
+    cur = cursor_offset(e);
+    if (cur < e->anchor_off) { *start = cur; *length = e->anchor_off - cur; }
+    else { *start = e->anchor_off; *length = cur - e->anchor_off; }
+    return 1;
+}
+
+uint32_t editor_selection_lf_count(const struct editor *e) {
+    if (!e->sel_active) return 0;
+    return e->cy > e->anchor_line ? e->cy - e->anchor_line : e->anchor_line - e->cy;
+}
+
+uint32_t editor_selection_last_lf(const struct editor *e) {
+    uint32_t start, length;
+    /* The later endpoint's line starts one byte after the last LF. */
+    if (!editor_selection(e, &start, &length) || !editor_selection_lf_count(e)) return 0;
+    return (e->cy > e->anchor_line ? e->line_start : e->anchor_line_start) - 1U - start;
+}
+
+int editor_copy_range(const struct editor *e, uint32_t offset, uint32_t count, char *out) {
+    uint32_t length = editor_length(e);
+    if (offset > length || count > length - offset) return -1;
+    while (count) {
+        const char *p;
+        uint32_t n, i;
+        if (offset < e->gap_start) {
+            p = e->text + offset;
+            n = e->gap_start - offset;
+        } else {
+            p = e->text + offset + gap_size(e);
+            n = length - offset;
+        }
+        if (n > EDITOR_MOVE_SERVICE_BYTES) n = EDITOR_MOVE_SERVICE_BYTES;
+        if (n > count) n = count;
+        for (i = 0; i < n; ++i) out[i] = p[i];
+        out += n;
+        offset += n;
+        count -= n;
+        if (count && terminal_service_rx() < 0) return -1;
+    }
+    return 0;
+}
+
+int editor_delete_selection(struct editor *e) {
+    uint32_t start, count, lines;
+    uint32_t s_line, s_col, s_line_start, e_col, e_line_length;
+    if (!state_valid(e)) return -1;
+    if (!editor_selection(e, &start, &count)) return 0;
+    if (!count) {                           /* D4: empty selection: cancel only */
+        cancel_selection(e);
+        return 1;
+    }
+    lines = editor_selection_lf_count(e);
+    if (e->anchor_off < cursor_offset(e)) {
+        s_line = e->anchor_line; s_col = e->anchor_col; s_line_start = e->anchor_line_start;
+        e_col = e->cx; e_line_length = e->line_length;
+    } else {
+        s_line = e->cy; s_col = e->cx; s_line_start = e->line_start;
+        e_col = e->anchor_col; e_line_length = e->anchor_line_length;
+    }
+    /* Move the gap to the nearer end of the range, then widen it over the
+     * range. The logical text is unchanged by the move, even if it fails. */
+    {
+        uint32_t end = start + count;
+        uint32_t to_start = e->gap_start > start ? e->gap_start - start : start - e->gap_start;
+        uint32_t to_end = e->gap_start > end ? e->gap_start - end : end - e->gap_start;
+        if (to_end < to_start) {
+            if (move_gap(e, end) < 0) return -1;
+            e->gap_start -= count;
+        } else {
+            if (move_gap(e, start) < 0) return -1;
+            e->gap_end += count;
+        }
+    }
+    /* O(1): the joined line = start line up to the start column + the end
+     * line after the end column. */
+    e->cy = s_line;
+    e->cx = s_col;
+    e->line_start = s_line_start;
+    e->line_length = s_col + (e_line_length - e_col);
+    e->line_count -= lines;
+    cancel_selection(e);
+    e->dirty = 1;
+    ++e->edits;
+    e->diagnostic = EDITOR_DIAG_READY;
+    /* The cursor never moves below the old cursor. If its line is above the
+     * view, update_offsets resets the top to the cursor line; otherwise the
+     * deletion lies after top_start, which stays valid. */
+    if (update_offsets(e) < 0) return -1;
+    return 1;
+}
+
+int editor_insert_block(struct editor *e, const char *data, uint32_t count) {
+    uint32_t i, done, lines = 0, last_lf = 0, at;
+    if (!state_valid(e) || (!data && count)) return -1;
+    if (count > e->capacity - editor_length(e)) {   /* cannot overflow */
+        e->diagnostic = EDITOR_DIAG_DOCUMENT_FULL;
+        return EDITOR_INSERT_FULL;
+    }
+    if (!count) return 0;
+    at = cursor_offset(e);
+    if (move_gap(e, at) < 0 || terminal_service_rx() < 0) return -1;
+    /* Copy into the gap without committing: the logical text stays
+     * unchanged until every byte has been validated and copied. */
+    for (done = 0; done < count;) {
+        uint32_t n = count - done;
+        if (n > EDITOR_MOVE_SERVICE_BYTES) n = EDITOR_MOVE_SERVICE_BYTES;
+        for (i = 0; i < n; ++i) {
+            char c = data[done + i];
+            if (c == '\n') { ++lines; last_lf = done + i; }
+            else if (!printable(c)) return -1;
+            e->text[e->gap_start + done + i] = c;
+        }
+        done += n;
+        if (done < count && terminal_service_rx() < 0) return -1;
+    }
+    e->gap_start += count;
+    if (e->sel_active) cancel_selection(e); /* D3 */
+    if (!lines) {
+        e->cx += count;
+        e->line_length += count;
+    } else {
+        uint32_t rest = e->line_length - e->cx;
+        e->cy += lines;
+        e->line_count += lines;
+        e->line_start = at + last_lf + 1U;
+        e->cx = count - last_lf - 1U;
+        e->line_length = e->cx + rest;
+    }
+    e->dirty = 1;
+    ++e->edits;
+    e->diagnostic = EDITOR_DIAG_READY;
+    if (update_offsets(e) < 0) return -1;
+    return 1;
 }
 
 static int append(const char *data, unsigned int count) {
@@ -530,26 +814,94 @@ static int cup(unsigned int row, unsigned int column) {
     return 0;
 }
 
+/* Stage 4C: what the terminal currently shows, row by row (rows 1..25),
+ * as the exact bytes last sent for each row (CUP, EL, content). A partial
+ * frame (selection rendering only) sends just the rows whose bytes differ.
+ * shown_valid is cleared by editor_render_invalidate (modal screens and
+ * other output), by the row-25-only renderers and by any failed write. */
+#define ROW_STORE 104U
+static char shown[25][ROW_STORE];
+static unsigned char shown_length[25];
+static int shown_valid;
+static uint8_t shown_selection;
+static uint32_t shown_rowoff, shown_coloff, shown_edits, shown_capacity;
+static const char *shown_text;
+static unsigned int row_offset[25], row_bytes[25];
+
+void editor_render_invalidate(void) { shown_valid = 0; }
+
+/* Close row index (0..24) that started at frame offset begin: in a partial
+ * frame an unchanged row is dropped again; otherwise it is kept and
+ * remembered for the store update after a successful write. */
+static int row_done(unsigned int index, unsigned int begin, int partial) {
+    unsigned int n = frame_length - begin, i;
+    if (n > ROW_STORE) return -1;
+    if (partial && n == shown_length[index]) {
+        for (i = 0; i < n && frame[begin + i] == shown[index][i]; ++i) {}
+        if (i == n) {
+            frame_length = begin;
+            row_bytes[index] = 0;
+            return 0;
+        }
+    }
+    row_offset[index] = begin;
+    row_bytes[index] = n;
+    return 0;
+}
+
+/* Visible document bytes [from, from + count) in <=16-byte blocks with RX
+ * service after each block (unchanged cadence for an unselected row). */
+static int row_bytes_out(const struct editor *e, uint32_t from, unsigned int count) {
+    unsigned int i;
+    for (i = 0; i < count;) {
+        char chunk[16];
+        unsigned int j, n = count - i;
+        if (n > 16U) n = 16U;
+        for (j = 0; j < n; ++j) {
+            chunk[j] = byte_at(e, from + i + j);
+            if (!printable(chunk[j])) return -1;
+        }
+        if (append(chunk, n) < 0 || terminal_service_rx() < 0) return -1;
+        i += n;
+    }
+    return 0;
+}
+
+#define SGR_REVERSE "\033[7m"
+#define SGR_RESET "\033[0m"
+
 #ifdef KILO_D07_TRACE_TIMING
 static int render_frame(const struct editor *e) {
 #else
 int editor_render(const struct editor *e) {
 #endif
-    uint32_t start;
-    unsigned int s, screen_row, screen_column;
+    uint32_t start, sel_start = 0, sel_length = 0, sel_end;
+    unsigned int s, screen_row, screen_column, begin;
+    int partial;
     if (!state_valid(e)) return -1;
     screen_row = (unsigned int)(e->cy - e->rowoff) + 1U;
     screen_column = (unsigned int)(e->cx - e->coloff) + 1U;
     if (terminal_service_rx() < 0) return -1;
+    editor_selection(e, &sel_start, &sel_length);
+    sel_end = sel_start + sel_length;
+    /* Stage 4C (D8): a partial frame only around selection changes, and
+     * only when the shown rows can be trusted and the document and view are
+     * those of the last frame. Everything else is a full frame, exactly as
+     * before Stage 4. */
+    partial = shown_valid && (e->sel_active || shown_selection) &&
+        shown_text == e->text && shown_capacity == e->capacity &&
+        shown_edits == e->edits && shown_rowoff == e->rowoff && shown_coloff == e->coloff;
     frame_length = 0;
     start = e->top_start;
     if (literal("\033[0m\033[?25l") < 0) return -1;
     for (s = 1; s <= EDITOR_TEXT_ROWS; ++s) {
         uint32_t document_row = e->rowoff + s - 1U;
         if (terminal_service_rx() < 0) return -1;
+        begin = frame_length;
         if (cup(s, 1) < 0 || literal("\033[2K") < 0) return -1;
         if (document_row < e->line_count) {
-            uint32_t end, i, visible;
+            uint32_t end, visible = 0, from, hs, he;
+            int reverse = 0;
             /* M2.3-RXFIX3 (B1): service after the row prefix, before the
              * line end is determined (find_eol for non-cursor rows). */
             if (terminal_service_rx() < 0) return -1;
@@ -566,24 +918,42 @@ int editor_render(const struct editor *e) {
             if (end - start > e->coloff) {
                 visible = end - start - e->coloff;
                 if (visible > EDITOR_COLS) visible = EDITOR_COLS;
-                /* At most 80 visible bytes, copied in <=16-byte blocks. RX
-                 * service cannot mutate the document or assembled frame. */
-                for (i = 0; i < visible;) {
-                    char chunk[16];
-                    unsigned int j, count = visible - i;
-                    if (count > 16U) count = 16U;
-                    for (j = 0; j < count; ++j) {
-                        chunk[j] = byte_at(e, start + e->coloff + i + j);
-                        if (!printable(chunk[j])) return -1;
-                    }
-                    if (append(chunk, count) < 0 || terminal_service_rx() < 0) return -1;
-                    i += count;
+            }
+            from = start + e->coloff;
+            /* Stage 4C: the selected part of the visible bytes in reverse
+             * video: [hs, he) = selection ∩ [from, from + visible). */
+            hs = sel_start > from ? sel_start : from;
+            he = sel_end < from + visible ? sel_end : from + visible;
+            if (!sel_length || hs >= he) hs = he = from + visible;
+            /* At most 80 visible bytes, copied in <=16-byte blocks. RX
+             * service cannot mutate the document or assembled frame. */
+            if (row_bytes_out(e, from, (unsigned int)(hs - from)) < 0) return -1;
+            if (he > hs) {
+                if (literal(SGR_REVERSE) < 0 ||
+                    row_bytes_out(e, hs, (unsigned int)(he - hs)) < 0) return -1;
+                reverse = 1;
+                if (he < from + visible) {
+                    if (literal(SGR_RESET) < 0) return -1;
+                    reverse = 0;
                 }
             }
+            if (row_bytes_out(e, he, (unsigned int)(from + visible - he)) < 0) return -1;
+            /* D7: a selected line break as one reverse-video space in the
+             * cell after the line, if that cell is visible. */
+            if (sel_length && end < editor_length(e) && sel_start <= end && end < sel_end &&
+                end - start >= e->coloff && end - start - e->coloff < EDITOR_COLS) {
+                if (!reverse && literal(SGR_REVERSE) < 0) return -1;
+                if (literal(" ") < 0) return -1;
+                reverse = 1;
+            }
+            /* Never leave reverse video active after a row. */
+            if (reverse && literal(SGR_RESET) < 0) return -1;
             start = end + 1U;
         }
+        if (row_done(s - 1U, begin, partial) < 0) return -1;
     }
     if (terminal_service_rx() < 0) return -1;
+    begin = frame_length;
     if (cup(24, 1) < 0 || literal("\033[2KRow ") < 0 || decimal(e->cy + 1U) < 0 ||
         literal("/") < 0 || decimal(e->line_count) < 0 ||
         literal(" Col ") < 0 || decimal(e->cx) < 0 ||
@@ -593,15 +963,24 @@ int editor_render(const struct editor *e) {
     if (terminal_service_rx() < 0) return -1;
     if (literal(" Used ") < 0 || decimal(editor_length(e)) < 0 ||
         literal("/") < 0 || decimal(e->capacity) < 0 ||
-        literal(" | ") < 0 ||
-        literal(e->diagnostic == EDITOR_DIAG_DOCUMENT_FULL ? "DOCUMENT FULL" : "READY") < 0)
+        literal(" | ") < 0)
         return -1;
+    /* Stage 4C: "SEL <n> B" (at most 13 characters, as DOCUMENT FULL)
+     * while a selection is active and no diagnostic is shown. */
+    if (e->diagnostic == EDITOR_DIAG_DOCUMENT_FULL) {
+        if (literal("DOCUMENT FULL") < 0) return -1;
+    } else if (e->sel_active) {
+        if (literal("SEL ") < 0 || decimal(sel_length) < 0 || literal(" B") < 0) return -1;
+    } else if (literal("READY") < 0) return -1;
+    if (row_done(23U, begin, partial) < 0) return -1;
     /* One service covers both after status and before warning. */
     if (terminal_service_rx() < 0) return -1;
+    begin = frame_length;
     if (cup(25, 1) < 0 || literal("\033[2K") < 0) return -1;
     if (e->message) {
         if (message_text(e->message) < 0) return -1;
     } else if (file_line(e) < 0) return -1;
+    if (row_done(24U, begin, partial) < 0) return -1;
     if (terminal_service_rx() < 0) return -1;
     if (e->message_cursor) {
         if (cup(25, e->message_cursor) < 0) return -1;
@@ -609,22 +988,40 @@ int editor_render(const struct editor *e) {
     if (literal("\033[?25h") < 0) return -1;
     /* Bound: 10 + 2084 + (11 + 76) + (11 + 79) + 14 = 2285 for 7-digit
      * numbers; row 25 holds at most EDITOR_MESSAGE_MAX characters (messages
-     * and the FIO-SAVE file line). No ED/CR/LF, padding or colors are emitted.
-     * Assemble everything before issuing any write, including on errors. */
+     * and the FIO-SAVE file line). Stage 4C adds at most 9 bytes per text
+     * row (SGR 7, SGR 0, the line-break cell): 2285 + 23 * 9 = 2492. A
+     * partial frame is a subset of the full one. No ED/CR/LF, padding or
+     * colors are emitted. Assemble everything before issuing any write,
+     * including on errors. */
     if (frame_length > EDITOR_FRAME_BOUND) return -1;
     if (terminal_service_rx() < 0) return -1;
-#ifdef KILO_D07_TRACE_TIMING
+    shown_valid = 0;
     {
         int result;
+#ifdef KILO_D07_TRACE_TIMING
         D07_END(D07_BUILD, D07_SUCCESS);
         D07_BEGIN(D07_TX);
         result = terminal_write(frame, frame_length);
         D07_END(D07_TX, result < 0 ? D07_FAILED : D07_SUCCESS);
-        return result;
-    }
 #else
-    return terminal_write(frame, frame_length);
+        result = terminal_write(frame, frame_length);
 #endif
+        if (result < 0) return result;
+    }
+    for (s = 0; s < 25U; ++s) {
+        unsigned int i;
+        if (!row_bytes[s]) continue;
+        for (i = 0; i < row_bytes[s]; ++i) shown[s][i] = frame[row_offset[s] + i];
+        shown_length[s] = (unsigned char)row_bytes[s];
+    }
+    shown_valid = 1;
+    shown_selection = e->sel_active;
+    shown_text = e->text;
+    shown_capacity = e->capacity;
+    shown_edits = e->edits;
+    shown_rowoff = e->rowoff;
+    shown_coloff = e->coloff;
+    return 0;
 }
 
 #ifdef KILO_D07_TRACE_TIMING
@@ -643,6 +1040,7 @@ int editor_render(const struct editor *e) {
 /* FIO-SAVE I3: row 25 only: CUP(25,1) EL text CUP(row,col); <= 99 bytes. */
 int editor_render_status_row(const struct editor *e, const char *text) {
     if (!state_valid(e) || !text) return -1;
+    shown_valid = 0;                        /* Stage 4C: row 25 changes */
     frame_length = 0;
     if (cup(25, 1) < 0 || literal("\033[2K") < 0 || message_text(text) < 0 ||
         cup((unsigned int)(e->cy - e->rowoff) + 1U, (unsigned int)(e->cx - e->coloff) + 1U) < 0)
@@ -655,6 +1053,7 @@ int editor_render_status_row(const struct editor *e, const char *text) {
  * ?25l CUP(25,1) EL <row 25> CUP ?25h; <= 111 bytes. */
 int editor_render_row25(const struct editor *e) {
     if (!state_valid(e)) return -1;
+    shown_valid = 0;                        /* Stage 4C: row 25 changes */
     frame_length = 0;
     if (literal("\033[?25l") < 0 || cup(25, 1) < 0 || literal("\033[2K") < 0) return -1;
     if (e->message) {

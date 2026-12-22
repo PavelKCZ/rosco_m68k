@@ -284,6 +284,8 @@ static int decode(void) {
         case '1': case '7': return KEY_HOME;
         case '4': case '8': return KEY_END;
         case '3': return KEY_DELETE;
+        case '5': return KEY_PAGE_UP;         /* Stage 4: CSI 5~ */
+        case '6': return KEY_PAGE_DOWN;       /* Stage 4: CSI 6~ */
         }
     }
     return KEY_NONE;
@@ -314,8 +316,9 @@ static enum terminal_input_result parse_byte(unsigned char c, int *key) {
 #endif
 #endif
 #ifdef KILO_PERF
-        /* Stage 6A.1-B: Ctrl-B microbenchmarks, Ctrl-L last report. */
-        if (c == 2 || c == 12) { *key = c; return TERMINAL_INPUT_EVENT; }
+        /* Stage 6A.1-B: Ctrl-Y (Stage 4C; was Ctrl-B) microbenchmarks,
+         * Ctrl-L last report. */
+        if (c == 25 || c == 12) { *key = c; return TERMINAL_INPUT_EVENT; }
 #endif
         if (c == 13) *key = KEY_ENTER; /* Raw CR; LF is always ignored. */
         else if (c == 8 || c == 127) *key = KEY_BACKSPACE;
@@ -324,6 +327,11 @@ static enum terminal_input_result parse_byte(unsigned char c, int *key) {
         else if (c == 19) *key = KEY_SAVE;   /* FIO-SAVE I3: Ctrl-S */
         else if (c == 23) *key = KEY_SAVE_AS; /* FIO-SAVE I3: Ctrl-W */
         else if (c == 7) *key = KEY_HELP;     /* Stage 2: Ctrl-G */
+        else if (c == 1) *key = KEY_SELECT_ALL; /* Stage 4: Ctrl-A */
+        else if (c == 2) *key = KEY_MARK;     /* Stage 4: Ctrl-B */
+        else if (c == 3) *key = KEY_COPY;     /* Stage 4: Ctrl-C */
+        else if (c == 24) *key = KEY_CUT;     /* Stage 4: Ctrl-X */
+        else if (c == 22) *key = KEY_PASTE;   /* Stage 4: Ctrl-V */
         else if (c >= 32 && c <= 126) *key = c;
     } else if (state == ESCAPE) {
         if (c == '[') state = CSI;
@@ -426,6 +434,16 @@ enum terminal_input_result terminal_read_input(int *key) {
 
 enum terminal_input_result terminal_poll_input(int *key) {
     return read_input(key, 1);
+}
+
+enum terminal_input_result terminal_read_input_esc(int *key) {
+    int pending = terminal_escape_pending();
+    enum terminal_input_result r = read_input(key, 0);
+    if (r == TERMINAL_INPUT_EMPTY && pending && !terminal_escape_pending()) {
+        *key = KEY_ESCAPE;
+        return TERMINAL_INPUT_EVENT;
+    }
+    return r;
 }
 
 int terminal_read_key(int *key) {

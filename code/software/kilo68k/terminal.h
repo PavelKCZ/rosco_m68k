@@ -11,7 +11,13 @@ enum terminal_key {
     /* FIO-SAVE I3: Ctrl-S (0x13) and Ctrl-W (0x17) in the input state. */
     KEY_SAVE, KEY_SAVE_AS,
     /* Stage 2 UI-HELP: F1 (SS3 P or CSI 11~) and Ctrl-G (0x07). */
-    KEY_HELP
+    KEY_HELP,
+    /* Stage 4 EDIT-BLOCK: PgUp/PgDn (CSI 5~ / 6~), handled by editor_key. */
+    KEY_PAGE_UP, KEY_PAGE_DOWN,
+    /* Stage 4 EDIT-BLOCK commands (main.c): a lone Esc (only from
+     * terminal_read_input_esc), Ctrl-A (0x01), Ctrl-B (0x02), Ctrl-C (0x03),
+     * Ctrl-X (0x18) and Ctrl-V (0x16) in the input state. */
+    KEY_ESCAPE, KEY_SELECT_ALL, KEY_MARK, KEY_COPY, KEY_CUT, KEY_PASTE
 };
 
 enum terminal_input_result {
@@ -52,6 +58,13 @@ enum terminal_input_result terminal_read_input(int *key);
  * temporary polling mode, always attempting timed-mode restoration.
  * EMPTY polling never applies a parser timeout. No pumping or prefetch. */
 enum terminal_input_result terminal_poll_input(int *key);
+/* Stage 4C: terminal_read_input, except that a lone Esc is reported as the
+ * event KEY_ESCAPE: the parser held an ESC (terminal_escape_pending) and this
+ * timed read timed out without a following byte, returning the parser to
+ * its input state. The same rule as the prompts (prompt.c wait_key); an ESC
+ * that starts a CSI/SS3 sequence, an ESC in HOLD and an ESC followed by
+ * another byte within the timeout are never reported. Consumes no byte. */
+enum terminal_input_result terminal_read_input_esc(int *key);
 /* Transport failures latch until a new open; close must still be called.
  * Reads consume the bounded RX FIFO before performing a timed read.
  * Compatibility wrapper: ERROR -> -1, EMPTY/PROGRESS -> 0, EVENT -> 1.

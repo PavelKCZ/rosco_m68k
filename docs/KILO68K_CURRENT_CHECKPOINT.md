@@ -4,18 +4,23 @@ Living status document, updated in place at milestones (see `AGENTS.md`, "Sessio
 Older `docs/KILO_*_CHECKPOINT.md` files and the resume documents in `/home/pavelk/rosco/` are
 historical records.
 
-Last update: 2026-12-20, Stage 6A.5-C: FAT end-of-directory termination (E0) integrated in the working tree (not yet committed), hardware validated in 6A.5-B; the directory-sector cache stays outside the repository (preserved, deferred). Next: commit review, then Stage 4 EDIT-BLOCK. Mandatory constraints ARCH-PWR-01 and ARCH-MEDIA-01 below.
+Last update: 2026-12-22, Stage 4 EDIT-BLOCK complete: host, emulator and owner-operated hardware validation of KILOS4C.BIN passed (all 8 hardware groups); committed together with this checkpoint update. Stage 6A is closed (`f3a4a04`). Next: Stage 5 EDIT-FIND/REPLACE (not started). Mandatory constraints ARCH-PWR-01 and ARCH-MEDIA-01 below.
 
 ## Baseline
 
-- Branch `feature/kilo-editor`: the Stage 3 commit on top of `bb35680` (Stage 2),
+- Branch `feature/kilo-editor`: the Stage 4 commit on top of `f3a4a04` (Stage 6A.5 E0),
+  `6ddb1ba` (Stage 6A.1 instrumentation), `85191c4` (Stage 3), `bb35680` (Stage 2),
   `14f434c` (Stage 1), `fcb150b` (instructions) and `35d7f71` (Save As).
-- Current hardware-tested image: **KILOS3.BIN** (Stage 3, below). Earlier: KILOS2R1.BIN
-  (Stage 2), KILOS1.BIN (Stage 1), KILOR2.BIN (FIO-SAVE I6 validation).
+- Current hardware-tested image: **KILOS4C.BIN** (Stage 4, below). Previous production
+  baseline: **K64E0P.BIN** (`f3a4a04`, Stage 6A.5). Earlier: KILOS3.BIN (Stage 3),
+  KILOS2R1.BIN (Stage 2), KILOS1.BIN (Stage 1), KILOR2.BIN (FIO-SAVE I6 validation).
+- Production build: libraries and Kilo68k with `EXTRA_CFLAGS="-g -O2 -DFATFS_DIR_EOD=1"`
+  (README "Build and run").
 - Features: editing (128 KiB gap buffer), read-only Open (Ctrl-O), Save As to a new file
   (Ctrl-W; Ctrl-S on an unnamed document), path editing with a cursor (Stage 1), built-in
   help (F1 or Ctrl-G, Esc closes; Stage 2), Ctrl-S verified replacement of the named file
-  (Stage 3). Overwrite, rename, delete and truncate are not
+  (Stage 3), FAT end-of-directory termination (Stage 6A.5), block selection with an
+  internal 128 KiB clipboard and PgUp/PgDn (Stage 4). Rename, delete and truncate are not
   implemented.
 
 ## Stage 1 — UI-LINEEDIT (complete)
@@ -389,22 +394,27 @@ name in a subdirectory, Save As about 5 s.) No root cause is established.
   need a PC check.
 - Deferred FAT library work: general rename, truncate, `.`/`..` entries in
   `fl_createdirectory`.
-- PageUp/PageDown are not implemented (the parser does not map CSI 5~/6~); an optional
-  future navigation enhancement, outside the current roadmap stages.
+- PgUp/PgDn (CSI 5~/6~, 23 rows) are implemented since Stage 4; jumping to the document
+  start/end and word navigation are not.
+- Large block operations take seconds and block the editor; no undo (hardware, LARGE.TXT
+  119 813 B, manual: Copy ≈ 4 s, Cut ≈ 3 s, Paste ≈ 4 s; see Stage 4).
+- Ordinary cursor navigation redraws the full frame (possible Stage 6B improvement).
 - See `AGENTS.md` "Known limitations". Stages 1 and 2 add none; the confirmation prompts
   (`Discard changes?`, quit, mixed line endings) still redraw the full frame (rare).
 - `code/software/kilo68k/README.md` does not yet describe Save As or the new prompt keys
   (Stage 7).
 
-## Next — revised roadmap (owner decision, 2026-12-17)
+## Next — revised roadmap (owner decision, 2026-12-17; status 2026-12-22)
 
-File-I/O performance comes before further editing features. Stage identifiers are kept;
+File-I/O performance came before further editing features. Stage identifiers are kept;
 execution order:
-1. **Stage 6A — FILE I/O PERFORMANCE AND FILESYSTEM ARCHITECTURE** (next; not started).
-2. Stage 4 — EDIT-BLOCK (deferred until 6A is accepted by the owner).
-3. Stage 5 — EDIT-FIND/REPLACE (Find and Replace; scope to be agreed).
-4. Stage 6B — FINAL PERFORMANCE AND REGRESSION.
-5. Stage 7 — DOCUMENTATION AND KILO68K 1.0 RELEASE (README update included).
+1. Stage 6A — FILE I/O PERFORMANCE AND FILESYSTEM ARCHITECTURE: **closed** (E0 committed
+   as `f3a4a04`; directory-sector cache preserved outside the repository, deferred).
+2. Stage 4 — EDIT-BLOCK: **complete** (below).
+3. **Stage 5 — EDIT-FIND/REPLACE** (next; not started; scope to be agreed).
+4. Stage 6B — FINAL PERFORMANCE AND REGRESSION (candidate: partial redraw for ordinary
+   cursor navigation, see Stage 4).
+5. Stage 7 — DOCUMENTATION AND KILO68K 1.0 RELEASE (full README update included).
 
 **Reference baseline for 6A comparisons:** `85191c4` / KILOS3.BIN (identity above), kept
 unchanged. Owner hardware observations (not instrumented): small-file Ctrl-S replacement
@@ -593,7 +603,8 @@ every reconciliation check OK, no failure; post-test card check (read-only) OK, 
 **Stage 6A.1 closure (accepted by the owner, 2026-12-18).** The instrumentation is kept as a
 reusable development capability (`-DKILO_PERF`, diagnostic build only; Ctrl-B/Ctrl-L exist
 only there — Ctrl-B is reserved for a possible Stage 4 block command in the production
-editor). Evidence package `KILO68K_STAGE6A0_6A1_EVIDENCE_2026-12-18` prepared in scratch
+editor). **Since Stage 4 the microbenchmark key is Ctrl-Y** (Ctrl-B starts a selection);
+Ctrl-L is unchanged. Evidence package `KILO68K_STAGE6A0_6A1_EVIDENCE_2026-12-18` prepared in scratch
 (838 files, 9.6 MB, without the reproducible 2 GiB emulator images).
 
 **Stage 6A.2 — proposed discussion order (not an approved design):** 1. directory-sector
@@ -696,6 +707,8 @@ termination (E0), integration.**
   NEW9/SMALL/LARGE) were skipped. The production session covered reopen; S4 established the
   file contents. Clean Ctrl-S was validated in the emulator but not exercised on hardware with
   E0. It can be included opportunistically in a future hardware test; not a blocker.
+  **Closed in Stage 4E:** reopen followed by a clean Ctrl-S reported `NO CHANGES TO SAVE` on
+  the hardware (owner-reported, KILOS4C.BIN).
 - **6A.5-C integration:**
   - library-only change, `FATFS_DIR_EOD` (default 0 for all sdfat clients);
   - the Kilo68k production build uses `-DFATFS_DIR_EOD=1` for libs and kilo68k;
@@ -714,3 +727,81 @@ termination (E0), integration.**
 - **Evidence (scratch, private, not in the repository):** `stage6a4b/` (6A.4-B/C), `stage6a4d/`
   (EOD candidate, emulator `kilo_6a4d`), `stage6a5a/` (candidates, runbook, hardware
   acceptance).
+
+**Stage 6A closure:** E0 committed as `f3a4a04` "feat(sdfat): add FAT end-of-directory
+termination for Kilo68k" and pushed; production image K64E0P.BIN. Stage 6A is closed.
+
+## Stage 4 — EDIT-BLOCK (complete, hardware validated, 2026-12-21/22)
+
+**Scope (owner decisions D1–D13 with amendments):**
+- Keys: Ctrl-B begins a selection (ignored while one is active), Ctrl-A Select All (anchor
+  0, cursor at the end), Ctrl-C Copy, Ctrl-X Cut, Ctrl-V Paste, Esc cancels, Delete /
+  Backspace delete the selection, PgUp/PgDn (CSI 5~/6~) move 23 rows. Word navigation is
+  deferred. The `KILO_PERF` microbenchmark moved from Ctrl-B to Ctrl-Y.
+- Selection: anchor + cursor, forwards and backwards, across lines; the text never changes
+  while a selection is active. Typing and Enter cancel the selection and insert (no implicit
+  replace). Copy ends the selection (cursor and dirty flag unchanged). An empty selection:
+  Copy/Cut report `NOTHING SELECTED` and keep selection and clipboard; Delete/Backspace only
+  cancel. Kept across Help, Save, Save As, cancelled and failed Open; a successful Open
+  clears it.
+- Clipboard: static 128 KiB RAM buffer, survives Open, lost at exit. Paste is all or
+  nothing (`PASTE REFUSED: DOCUMENT FULL`, state unchanged). Messages `COPIED/CUT/PASTED n
+  B`, `CLIPBOARD EMPTY`; status `| SEL n B`.
+- Lone Esc: detected by the parser timeout (≈ 0.1 s) in the main loop only
+  (`terminal_read_input_esc`); prompts, help and HOLD unchanged; Esc without a selection
+  does nothing.
+- Rendering: reverse video (SGR 7/0, reset within the row); a selected line break is a
+  reverse space; `EDITOR_FRAME_BOUND` 2285 → 2492. Partial redraw during a selection only:
+  rows whose rendered bytes changed are resent; full frames after content changes, view
+  changes and modal output (`editor_render_invalidate`). Normal-mode rendering unchanged.
+- Core: O(1) cursor/line bookkeeping, range delete moves the gap to the nearer end, insert
+  validates every byte before commit, RX serviced at least every 16 bytes.
+- Help: 25 rows with a BLOCK section.
+- Files: new `block.c/.h`, `clip.c/.h`, `tests/test_block.c`, `tests/test_block_keys.c`,
+  `tests/test_block_ui.c`; changed `editor.c/.h`, `terminal.c/.h`, `main.c`, `help.c`,
+  `perf.c` (comment), `tests/Makefile`, `tests/test_open.c` (0x16 is now `KEY_PASTE`).
+  sdfat, file I/O, E0, E2, the verification policy and the write latch are unchanged.
+
+**Host (4B/4C):** `test-block` / `sanitize-block` 234 325 model checks including byte-exact
+131 072-byte Copy/Cut/Paste, 7/7 deliberate defects caught; `test-block-keys` (production,
+`KILO_PERF`, `KILO_RX_DIAGNOSTICS`) and `test-block-ui` (15 000 full/partial equivalence
+checks against an attribute VT model, 7/7 rendering mutants caught); all 30 suites rc 0
+with sanitizers, including save/open with the real library, `fsave-*`, `fat-exchange`,
+`dir-eod`, `rxfix3`.
+
+**Candidate KILOS4C.BIN:** 84 072 B, CRC-32 `0x948060E7`, SHA-256
+`1dd98cc60b7035bf7c18a401b410ad77a8b3c4d2d6eb74b7a780edefc0d342bc`; isolated build from
+`f3a4a04` + the Stage 4 files, libraries and application with `EXTRA_CFLAGS="-g -O2
+-DFATFS_DIR_EOD=1"` (control: unmodified `f3a4a04` built the same way equals K64E0P).
+text 84 037 B, bss 485 064 B (clipboard 131 072, stored rows 2 600), `_end` 0x8CF30
+(baseline 0x6AF2C); about 426 KiB remain below the stack floor 0xF7800.
+
+**Emulator (4D, `kilo_s4`):** session `20261221-175710-0f18` CLEAN PASS, 73 screen checks
+(selection, navigation, editing, clipboard, D6, 131 072-byte capacity with refusal and
+byte-exact Paste, Save/reopen/clean Ctrl-S on `ARRANGE.TXT`); image: fatcheck 0 errors,
+`fsck.fat -n` rc 0, no `KILOSAVE.TMP`. The earlier session `20261221-174850-db04` failed on
+a harness timing error (a RAM read during the silent 128 KiB Copy), not a product defect.
+Emulated times (not hardware): 128 KiB Copy ≈ 3.9 s, Cut ≈ 3.4 s, Paste ≈ 5.4 s. Serial
+output during a selection step ≈ 79–176 B instead of a full frame (≈ 1.2–2.2 KB).
+
+**Hardware (4E, owner-reported, 2026-12-22):** exact KILOS4C.BIN on the rosco_m68k
+(MC68010 10 MHz, 5 MiB), Tera Term COM6 38400 8N1, operational card. Runbook groups 1–8 —
+start and Open, Tera Term key delivery and selection display (Ctrl-A/B/C/X/V, Esc,
+PgUp/PgDn), autorepeat and responsiveness, Copy/Cut/Paste/Delete, Save + reopen + clean
+Ctrl-S (`NO CHANGES TO SAVE`) + clipboard across Open, 128 KiB block operations on
+`/BENCH6A/LARGE.TXT` in RAM only (not saved), Help with a selection, exit: **all 8 PASS,
+no problems reported.** The clean Ctrl-S outstanding from Stage 6A.5 is physically
+validated. Owner observations (manual, approximate, not instrumented):
+- interactive block selection feels noticeably more responsive than ordinary cursor
+  navigation;
+- on `LARGE.TXT` (119 813 B, not the 131 072-byte emulator capacity workload): Copy ≈ 4 s,
+  Cut ≈ 3 s, Paste ≈ 4 s.
+
+No offline filesystem check of the card was performed after the test. Evidence:
+`kilo68k_diag/KILO68K_STAGE4_EDIT_BLOCK_EVIDENCE_2026-12-21/` (private) and the supplement
+`kilo68k_diag/KILO68K_STAGE4E_HARDWARE_ACCEPTANCE_2026-12-22.md`.
+
+**Stage 6B candidate (not approved):** ordinary cursor navigation always sends the full
+frame; selection movement uses partial redraw and was observed to be noticeably more
+responsive. Extending row-level partial redraw (or scrolling) to normal-mode navigation is
+a possible Stage 6B improvement, to be decided from measurements.

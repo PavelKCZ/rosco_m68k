@@ -5,7 +5,7 @@ HOST_CC ?= cc
 # -Wno-unused-function, as in software.mk for the target.
 CPPFLAGS = -I.. -I../../libs/src/termios/include -I../../libs/src/sdfat/include
 CFLAGS = -std=c11 -O1 -g -Wall -Wextra -Werror -pedantic -Wno-unused-function
-SOURCES = test.c ansi.c ../editor.c ../terminal.c ../main.c ../open.c ../fileio.c ../docid.c ../prompt.c ../lineedit.c ../help.c ../save.c ../fsave.c sdfat_stub.c
+SOURCES = test.c ansi.c ../editor.c ../terminal.c ../main.c ../open.c ../fileio.c ../docid.c ../prompt.c ../lineedit.c ../help.c ../save.c ../fsave.c sdfat_stub.c ../clip.c ../block.c
 HEADERS = ansi.h ../editor.h ../terminal.h ../open.h ../fileio.h ../docid.h ../prompt.h ../lineedit.h ../help.h ../save.h ../fsave.h ../../libs/src/termios/include/termios.h
 
 .PHONY: test sanitize
@@ -63,7 +63,7 @@ build/test-fileio-sanitize: $(FILEIO_SOURCES) $(FILEIO_HEADERS) Makefile
 
 # O2: read-only Open integration (real kmain, terminal, editor, open, fileio)
 # against scripted termios and SD/FAT mocks.
-OPEN_SOURCES = test_open.c ansi.c ../main.c ../terminal.c ../editor.c ../open.c ../fileio.c ../docid.c ../prompt.c ../lineedit.c ../help.c ../save.c ../fsave.c
+OPEN_SOURCES = test_open.c ansi.c ../main.c ../terminal.c ../editor.c ../open.c ../fileio.c ../docid.c ../prompt.c ../lineedit.c ../help.c ../save.c ../fsave.c ../clip.c ../block.c
 OPEN_HEADERS = ansi.h ../editor.h ../terminal.h ../open.h ../fileio.h ../docid.h ../prompt.h ../lineedit.h ../help.h ../save.h ../fsave.h ../prompt.h ../save.h ../fsave.h ../../libs/src/sdfat/include/sdfat.h
 
 .PHONY: test-open sanitize-open
@@ -190,7 +190,7 @@ build/test-fsave-unit-sanitize: $(UNIT_SOURCES) $(FSAVE_HEADERS) Makefile
 
 # FIO-SAVE I3/I4: integrated Save As / Open / Quit / overflow scenarios with
 # the real kmain, a scripted terminal and the REAL fat_io_lib over images.
-SAVE_APP = ../main.c ../terminal.c ../editor.c ../prompt.c ../lineedit.c ../help.c ../open.c ../save.c ../fsave.c ../fileio.c ../docid.c
+SAVE_APP = ../main.c ../terminal.c ../editor.c ../prompt.c ../lineedit.c ../help.c ../open.c ../save.c ../fsave.c ../fileio.c ../docid.c ../clip.c ../block.c
 SAVE_SOURCES = test_save.c ansi.c hostsd.c $(SAVE_APP)
 SAVE_WRAPS = -Wl,--wrap=fl_shutdown,--wrap=fl_last_error,--wrap=fl_fwrite,--wrap=fl_last_rollback_error
 SAVE_HEADERS = ansi.h hostsd.h ../editor.h ../terminal.h ../prompt.h ../lineedit.h ../help.h ../open.h ../save.h ../fsave.h ../fileio.h ../docid.h
@@ -282,6 +282,71 @@ build/test-lineedit: $(LINEEDIT_SOURCES) $(LINEEDIT_HEADERS) Makefile
 build/test-lineedit-sanitize: $(LINEEDIT_SOURCES) $(LINEEDIT_HEADERS) Makefile
 	mkdir -p build
 	$(HOST_CC) -I.. $(CFLAGS) -fno-omit-frame-pointer -fsanitize=address,undefined -fno-sanitize-recover=all $(LINEEDIT_SOURCES) -o $@
+
+# Stage 4B EDIT-BLOCK core: selection, block operations and the internal
+# clipboard (editor.c, clip.c) against a string model; terminal stand-ins in
+# the test itself.
+BLOCK_SOURCES = test_block.c ../editor.c ../clip.c
+BLOCK_HEADERS = ../editor.h ../clip.h ../terminal.h
+
+.PHONY: test-block sanitize-block
+test-block: build/test-block
+	./build/test-block
+
+sanitize-block: build/test-block-sanitize
+	./build/test-block-sanitize
+
+build/test-block: $(BLOCK_SOURCES) $(BLOCK_HEADERS) Makefile
+	mkdir -p build
+	$(HOST_CC) -I.. $(CFLAGS) $(BLOCK_SOURCES) -o $@
+
+build/test-block-sanitize: $(BLOCK_SOURCES) $(BLOCK_HEADERS) Makefile
+	mkdir -p build
+	$(HOST_CC) -I.. $(CFLAGS) -fno-omit-frame-pointer -fsanitize=address,undefined -fno-sanitize-recover=all $(BLOCK_SOURCES) -o $@
+
+# Stage 4C EDIT-BLOCK integration. test-block-keys: the terminal parser
+# (block keys, PgUp/PgDn, lone Esc) in the production, KILO_PERF and
+# KILO_RX_DIAGNOSTICS configurations. test-block-ui: selection rendering,
+# partial/full frame equivalence, frame sizes and the block commands through
+# the real kmain (inert SD/FAT stubs).
+KEYS_SOURCES = test_block_keys.c ../terminal.c
+UI_SOURCES = test_block_ui.c ../main.c ../terminal.c ../editor.c ../open.c ../fileio.c ../docid.c ../prompt.c ../lineedit.c ../help.c ../save.c ../fsave.c ../clip.c ../block.c sdfat_stub.c
+UI_HEADERS = ../editor.h ../terminal.h ../clip.h ../block.h ../help.h ../prompt.h
+
+.PHONY: test-block-keys sanitize-block-keys test-block-ui sanitize-block-ui
+test-block-keys: build/test-block-keys build/test-block-keys-perf build/test-block-keys-rxdiag
+	./build/test-block-keys && ./build/test-block-keys-perf && ./build/test-block-keys-rxdiag
+
+sanitize-block-keys: $(KEYS_SOURCES) ../terminal.h Makefile
+	mkdir -p build
+	$(HOST_CC) $(CPPFLAGS) $(CFLAGS) $(SAN) $(KEYS_SOURCES) -o build/test-block-keys-sanitize
+	./build/test-block-keys-sanitize
+
+build/test-block-keys: $(KEYS_SOURCES) ../terminal.h Makefile
+	mkdir -p build
+	$(HOST_CC) $(CPPFLAGS) $(CFLAGS) $(KEYS_SOURCES) -o $@
+
+build/test-block-keys-perf: $(KEYS_SOURCES) ../terminal.h Makefile
+	mkdir -p build
+	$(HOST_CC) $(CPPFLAGS) $(CFLAGS) -DKILO_PERF $(KEYS_SOURCES) -o $@
+
+build/test-block-keys-rxdiag: $(KEYS_SOURCES) ../terminal.h Makefile
+	mkdir -p build
+	$(HOST_CC) $(CPPFLAGS) $(CFLAGS) -DKILO_RX_DIAGNOSTICS $(KEYS_SOURCES) -o $@
+
+test-block-ui: build/test-block-ui
+	./build/test-block-ui
+
+sanitize-block-ui: build/test-block-ui-sanitize
+	./build/test-block-ui-sanitize
+
+build/test-block-ui: $(UI_SOURCES) $(UI_HEADERS) Makefile
+	mkdir -p build
+	$(HOST_CC) $(CPPFLAGS) $(CFLAGS) $(UI_SOURCES) -o $@
+
+build/test-block-ui-sanitize: $(UI_SOURCES) $(UI_HEADERS) Makefile
+	mkdir -p build
+	$(HOST_CC) $(CPPFLAGS) $(CFLAGS) $(SAN) $(UI_SOURCES) -o $@
 
 # Stage 3B FAT-EXCHANGE: fl_exchange against the REAL library (hostlib objects)
 # over copies of the mkfat FAT16/FAT32 fixtures, with an in-memory medium and
