@@ -17,7 +17,12 @@ enum terminal_key {
     /* Stage 4 EDIT-BLOCK commands (main.c): a lone Esc (only from
      * terminal_read_input_esc), Ctrl-A (0x01), Ctrl-B (0x02), Ctrl-C (0x03),
      * Ctrl-X (0x18) and Ctrl-V (0x16) in the input state. */
-    KEY_ESCAPE, KEY_SELECT_ALL, KEY_MARK, KEY_COPY, KEY_CUT, KEY_PASTE
+    KEY_ESCAPE, KEY_SELECT_ALL, KEY_MARK, KEY_COPY, KEY_CUT, KEY_PASTE,
+    /* Stage 5C EDIT-FIND/REPLACE (main.c, findcmd.c): Ctrl-F (0x06),
+     * Ctrl-N (0x0E) and F3 (SS3 R, CSI 13~), Ctrl-P (0x10), Ctrl-E (0x05);
+     * Tab (0x09) toggles the case mode in the Find/Replace prompts and is
+     * otherwise ignored. */
+    KEY_FIND, KEY_FIND_NEXT, KEY_FIND_PREV, KEY_REPLACE, KEY_TAB
 };
 
 enum terminal_input_result {
@@ -97,6 +102,49 @@ int terminal_service_discard(void *context);
  * Never waits for the line to become idle. 0 success, -1 latched error. */
 #define TERMINAL_DISCARD_ROUNDS 32U
 int terminal_discard_input(void);
+
+/* Stage 5B EDIT-FIND: operation-scoped input mode for long operations
+ * (search, Replace All preflight and mutation).
+ *
+ * terminal_op_begin enters polling mode once and takes over the input: the
+ * parser state and the bytes still queued in the software FIFO are fed, in
+ * their arrival order, to the operation scanner, and the FIFO is emptied.
+ * While the mode is active terminal_service_rx (and terminal_op_service) only
+ * pumps the DUART (at most 16 bytes, no tcsetattr) into the scanner; no byte
+ * is queued, so the software FIFO cannot overflow. Every byte is dropped
+ * except that the scanner tracks escape sequences: in TERMINAL_OP_SCAN mode a
+ * lone Esc (no further byte for TERMINAL_OP_ESC_TICKS clock ticks) requests
+ * cancellation; ESC [ and ESC O start a sequence (never a cancellation)
+ * that is swallowed to its final byte. terminal_op_end restores timed mode
+ * and hands the scanner state back to the parser (a pending ESC, an
+ * unfinished sequence, quiet or hold state), so no sequence fragment can
+ * reach the editor. Prompts and output are refused while the mode is
+ * active (terminal_read_input/poll/write/discard return an error without
+ * latching). The clock returns a free-running tick counter (100 Hz on the
+ * target); its wraparound is handled. */
+#include <stdint.h>
+#define TERMINAL_OP_SCAN 1
+#define TERMINAL_OP_DISCARD 2
+/* > 100 ms with a 100 Hz clock: the parser's VTIME of 0.1 s */
+#define TERMINAL_OP_ESC_TICKS 11U
+/* 0, or -1 (not open, a latched error, already active, invalid mode or a
+ * failed mode switch, which latches the transport error). */
+int terminal_op_begin(int mode, uint32_t (*clock)(void));
+/* Pump once: 0, or -1 for a latched transport error. */
+int terminal_op_service(void);
+/* 1 after a cancellation request in TERMINAL_OP_SCAN mode (sticky until the
+ * operation ends); 0 otherwise, also outside the mode. */
+int terminal_op_cancelled(void);
+/* 1 while the mode is active. */
+int terminal_op_active(void);
+/* Leave the mode (always, even after errors): 0, or -1 if the restoration of
+ * timed mode failed or a transport error is latched. */
+int terminal_op_end(void);
+#ifdef KILO_PERF
+/* Stage 5C instrumentation: operation-mode services and the empty ones
+ * (no byte available), cumulative. */
+extern uint32_t terminal_op_services, terminal_op_empty;
+#endif
 
 #ifdef KILO_RX_DIAGNOSTICS
 #include <stdint.h>

@@ -5,8 +5,8 @@ HOST_CC ?= cc
 # -Wno-unused-function, as in software.mk for the target.
 CPPFLAGS = -I.. -I../../libs/src/termios/include -I../../libs/src/sdfat/include
 CFLAGS = -std=c11 -O1 -g -Wall -Wextra -Werror -pedantic -Wno-unused-function
-SOURCES = test.c ansi.c ../editor.c ../terminal.c ../main.c ../open.c ../fileio.c ../docid.c ../prompt.c ../lineedit.c ../help.c ../save.c ../fsave.c sdfat_stub.c ../clip.c ../block.c
-HEADERS = ansi.h ../editor.h ../terminal.h ../open.h ../fileio.h ../docid.h ../prompt.h ../lineedit.h ../help.h ../save.h ../fsave.h ../../libs/src/termios/include/termios.h
+SOURCES = test.c ansi.c ../editor.c ../terminal.c ../main.c ../open.c ../fileio.c ../docid.c ../prompt.c ../lineedit.c ../help.c ../save.c ../fsave.c sdfat_stub.c ../clip.c ../block.c ../find.c ../findcmd.c hostclock.c
+HEADERS = ansi.h ../findcmd.h ../find.h ../editor.h ../terminal.h ../open.h ../fileio.h ../docid.h ../prompt.h ../lineedit.h ../help.h ../save.h ../fsave.h ../../libs/src/termios/include/termios.h
 
 .PHONY: test sanitize
 test: build/test
@@ -63,7 +63,7 @@ build/test-fileio-sanitize: $(FILEIO_SOURCES) $(FILEIO_HEADERS) Makefile
 
 # O2: read-only Open integration (real kmain, terminal, editor, open, fileio)
 # against scripted termios and SD/FAT mocks.
-OPEN_SOURCES = test_open.c ansi.c ../main.c ../terminal.c ../editor.c ../open.c ../fileio.c ../docid.c ../prompt.c ../lineedit.c ../help.c ../save.c ../fsave.c ../clip.c ../block.c
+OPEN_SOURCES = test_open.c ansi.c ../main.c ../terminal.c ../editor.c ../open.c ../fileio.c ../docid.c ../prompt.c ../lineedit.c ../help.c ../save.c ../fsave.c ../clip.c ../block.c ../find.c ../findcmd.c hostclock.c
 OPEN_HEADERS = ansi.h ../editor.h ../terminal.h ../open.h ../fileio.h ../docid.h ../prompt.h ../lineedit.h ../help.h ../save.h ../fsave.h ../prompt.h ../save.h ../fsave.h ../../libs/src/sdfat/include/sdfat.h
 
 .PHONY: test-open sanitize-open
@@ -190,7 +190,7 @@ build/test-fsave-unit-sanitize: $(UNIT_SOURCES) $(FSAVE_HEADERS) Makefile
 
 # FIO-SAVE I3/I4: integrated Save As / Open / Quit / overflow scenarios with
 # the real kmain, a scripted terminal and the REAL fat_io_lib over images.
-SAVE_APP = ../main.c ../terminal.c ../editor.c ../prompt.c ../lineedit.c ../help.c ../open.c ../save.c ../fsave.c ../fileio.c ../docid.c ../clip.c ../block.c
+SAVE_APP = ../main.c ../terminal.c ../editor.c ../prompt.c ../lineedit.c ../help.c ../open.c ../save.c ../fsave.c ../fileio.c ../docid.c ../clip.c ../block.c ../find.c ../findcmd.c hostclock.c
 SAVE_SOURCES = test_save.c ansi.c hostsd.c $(SAVE_APP)
 SAVE_WRAPS = -Wl,--wrap=fl_shutdown,--wrap=fl_last_error,--wrap=fl_fwrite,--wrap=fl_last_rollback_error
 SAVE_HEADERS = ansi.h hostsd.h ../editor.h ../terminal.h ../prompt.h ../lineedit.h ../help.h ../open.h ../save.h ../fsave.h ../fileio.h ../docid.h
@@ -310,7 +310,7 @@ build/test-block-sanitize: $(BLOCK_SOURCES) $(BLOCK_HEADERS) Makefile
 # partial/full frame equivalence, frame sizes and the block commands through
 # the real kmain (inert SD/FAT stubs).
 KEYS_SOURCES = test_block_keys.c ../terminal.c
-UI_SOURCES = test_block_ui.c ../main.c ../terminal.c ../editor.c ../open.c ../fileio.c ../docid.c ../prompt.c ../lineedit.c ../help.c ../save.c ../fsave.c ../clip.c ../block.c sdfat_stub.c
+UI_SOURCES = test_block_ui.c ../main.c ../terminal.c ../editor.c ../open.c ../fileio.c ../docid.c ../prompt.c ../lineedit.c ../help.c ../save.c ../fsave.c ../clip.c ../block.c sdfat_stub.c ../find.c ../findcmd.c hostclock.c
 UI_HEADERS = ../editor.h ../terminal.h ../clip.h ../block.h ../help.h ../prompt.h
 
 .PHONY: test-block-keys sanitize-block-keys test-block-ui sanitize-block-ui
@@ -382,3 +382,70 @@ build/test-dir-eod: test_dir_eod.c $(HOSTLIB_OBJS) Makefile
 
 build/test-dir-eod-sanitize: test_dir_eod.c $(HOSTLIB_SAN_OBJS) Makefile
 	$(HOST_CC) $(XCHG_FLAGS) $(SAN) test_dir_eod.c $(HOSTLIB_SAN_OBJS) -o $@
+
+# Stage 5B EDIT-FIND/REPLACE core. test-find: KMP search, counting and
+# Replace All (find.c) and the editor primitives against a naive oracle, with
+# terminal stand-ins (step-counted RX service cadence). test-find-rx: the
+# operation-scoped input mode and the cancellation scanner (terminal.c) with
+# a scripted termios and a test clock.
+FIND_SOURCES = test_find.c ../find.c ../editor.c ../clip.c
+FIND_HEADERS = ../find.h ../editor.h ../clip.h ../terminal.h
+FIND_RX_SOURCES = test_find_rx.c ../terminal.c
+
+.PHONY: test-find sanitize-find test-find-rx sanitize-find-rx
+test-find: build/test-find
+	./build/test-find
+
+sanitize-find: build/test-find-sanitize
+	./build/test-find-sanitize
+
+build/test-find: $(FIND_SOURCES) $(FIND_HEADERS) Makefile
+	mkdir -p build
+	$(HOST_CC) -I.. $(CFLAGS) -DFIND_TEST_STATS $(FIND_SOURCES) -o $@
+
+build/test-find-sanitize: $(FIND_SOURCES) $(FIND_HEADERS) Makefile
+	mkdir -p build
+	$(HOST_CC) -I.. $(CFLAGS) -DFIND_TEST_STATS $(SAN) $(FIND_SOURCES) -o $@
+
+test-find-rx: build/test-find-rx build/test-find-rx-perf build/test-find-rx-rxdiag
+	./build/test-find-rx && ./build/test-find-rx-perf && ./build/test-find-rx-rxdiag
+
+sanitize-find-rx: build/test-find-rx-sanitize
+	./build/test-find-rx-sanitize
+
+build/test-find-rx: $(FIND_RX_SOURCES) ../terminal.h Makefile
+	mkdir -p build
+	$(HOST_CC) $(CPPFLAGS) $(CFLAGS) $(FIND_RX_SOURCES) -o $@
+
+build/test-find-rx-perf: $(FIND_RX_SOURCES) ../terminal.h Makefile
+	mkdir -p build
+	$(HOST_CC) $(CPPFLAGS) $(CFLAGS) -DKILO_PERF $(FIND_RX_SOURCES) -o $@
+
+build/test-find-rx-rxdiag: $(FIND_RX_SOURCES) ../terminal.h Makefile
+	mkdir -p build
+	$(HOST_CC) $(CPPFLAGS) $(CFLAGS) -DKILO_RX_DIAGNOSTICS $(FIND_RX_SOURCES) -o $@
+
+build/test-find-rx-sanitize: $(FIND_RX_SOURCES) ../terminal.h Makefile
+	mkdir -p build
+	$(HOST_CC) $(CPPFLAGS) $(CFLAGS) $(SAN) $(FIND_RX_SOURCES) -o $@
+
+# Stage 5C EDIT-FIND/REPLACE integration: the commands through the real kmain
+# (scripted terminal, attribute VT model, host clock) and direct full/partial
+# frame equivalence with match highlights.
+FIND_UI_SOURCES = test_find_ui.c ../main.c ../terminal.c ../editor.c ../open.c ../fileio.c ../docid.c ../prompt.c ../lineedit.c ../help.c ../save.c ../fsave.c ../clip.c ../block.c ../find.c ../findcmd.c hostclock.c sdfat_stub.c
+FIND_UI_HEADERS = ../editor.h ../terminal.h ../find.h ../findcmd.h ../prompt.h ../lineedit.h ../help.h
+
+.PHONY: test-find-ui sanitize-find-ui
+test-find-ui: build/test-find-ui
+	./build/test-find-ui
+
+sanitize-find-ui: build/test-find-ui-sanitize
+	./build/test-find-ui-sanitize
+
+build/test-find-ui: $(FIND_UI_SOURCES) $(FIND_UI_HEADERS) Makefile
+	mkdir -p build
+	$(HOST_CC) $(CPPFLAGS) $(CFLAGS) $(FIND_UI_SOURCES) -o $@
+
+build/test-find-ui-sanitize: $(FIND_UI_SOURCES) $(FIND_UI_HEADERS) Makefile
+	mkdir -p build
+	$(HOST_CC) $(CPPFLAGS) $(CFLAGS) $(SAN) $(FIND_UI_SOURCES) -o $@

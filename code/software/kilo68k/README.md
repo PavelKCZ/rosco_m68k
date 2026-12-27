@@ -1,7 +1,8 @@
 # Kilo68k — 128 KiB gap-buffer editor with read-only SD file Open (hardware-validated)
 
-**Current status (2026-12-22):** Stage 4 EDIT-BLOCK added block selection and an internal
-clipboard (below); the authoritative status is `docs/KILO68K_CURRENT_CHECKPOINT.md`. This
+**Current status (2026-12-27):** Stage 4 EDIT-BLOCK added block selection and an internal
+clipboard, Stage 5 EDIT-FIND/REPLACE added text search and replace (both below, both
+hardware-validated); the authoritative status is `docs/KILO68K_CURRENT_CHECKPOINT.md`. This
 README is reviewed in full in Stage 7; parts of it still describe earlier stages.
 
 **Status as of 2026-12-01: M2.3 FINAL + read-only file Open (FIO0–FIO-O4).**
@@ -30,7 +31,8 @@ curses. It edits one document in RAM over a serial terminal (ANSI/VT100).
   describes them fully in Stage 7). Rename, truncate and delete are not implemented.
 - Ctrl+Q exits; with unsaved changes it first asks
   `Unsaved changes. Discard them and quit? (y/n)`.
-- There is no search, no syntax highlighting and no heap.
+- Find and Replace work on the document in RAM (Stage 5). There is no syntax
+  highlighting and no heap.
 
 ## Features and keys
 
@@ -46,7 +48,11 @@ curses. It edits one document in RAM over a serial terminal (ANSI/VT100).
 | Ctrl+B | 0x02 | start a selection (see "Block selection and clipboard") |
 | Ctrl+A | 0x01 | select the whole document |
 | Ctrl+C / Ctrl+X / Ctrl+V | 0x03 / 0x18 / 0x16 | copy / cut the selection, paste the internal clipboard |
-| Esc | 0x1B alone | cancel the selection |
+| Esc | 0x1B alone | cancel the selection; clear a match highlight; stop a running search |
+| Ctrl+F | 0x06 | find (see "Find and Replace") |
+| Ctrl+N / F3 | 0x0E / SS3 `R`, CSI `13~` | find the next match |
+| Ctrl+P | 0x10 | find the previous match |
+| Ctrl+E | 0x05 | replace from the cursor, or within the selected block |
 | Ctrl+O | 0x0F | open a file read-only from the SD card (see below) |
 | Ctrl+Q | 0x11 | exit; with unsaved changes asks `Discard them and quit? (y/n)` first |
 
@@ -60,7 +66,8 @@ row 25 shows one of the following, in order of priority:
 
 (After an uncertain save the hint reads `WRITES BLOCKED` instead of `^W save as`.)
 While a selection is active the status row also shows `| SEL n B` and selected text is
-in reverse video (see "Block selection and clipboard").
+in reverse video (see "Block selection and clipboard"). A found match is shown in reverse
+video with `| MATCH` on the status row (see "Find and Replace").
 Lines longer than 80 characters are shown only within the visible column window.
 
 The Save, Save As and help keys (Ctrl+S, Ctrl+W, F1/Ctrl+G) are listed on the built-in help
@@ -95,6 +102,51 @@ screen; this README describes them fully in Stage 7.
   changes redraw the full frame as before.
 - Terminal: Ctrl+C and Ctrl+V must reach the board as bytes 0x03 and 0x16 (true for the
   tested Tera Term setup).
+
+## Find and Replace (Stage 5)
+
+- **Find (Ctrl+F):** the row-25 prompt `Find: ` is prefilled with the last search text
+  (at most 64 characters; longer input scrolls horizontally). The usual line-editor keys
+  work (Left/Right, Home/End, Backspace/Delete, Ctrl+U, Enter, Esc). **Tab** toggles case
+  sensitivity; the label then reads `Find [Case]: `. The default is ASCII
+  case-insensitive. The search runs forwards from the cursor over the whole document and
+  wraps around at the end (`FOUND (WRAPPED)`); otherwise `NOT FOUND: <text>` and the
+  cursor does not move. An empty text gives `NOTHING TO FIND`.
+- **Next / Previous (Ctrl+N or F3 / Ctrl+P):** repeat the last search forwards or
+  backwards, with wraparound. Overlapping occurrences are visited. Without an earlier
+  search: `NO SEARCH TEXT: USE Ctrl-F`.
+- **Match highlight:** a found match is shown in reverse video and the status row shows
+  `| MATCH`. It is separate from a block selection (the two are never shown together; a
+  found match ends a selection). Any key other than Next, Previous or Help clears it;
+  Esc clears it without any other effect.
+- **Stopping a search:** Esc alone (recognised after about 0.1 s) stops a long search:
+  `SEARCH CANCELLED`, cursor and view unchanged. Keys typed while a search or count runs
+  are discarded, never inserted.
+- **Replace (Ctrl+E):** prompts `Replace: ` (Tab toggles `Replace [Case]: `) and
+  `With: ` (an empty replacement deletes). Without a selection the scope runs from the
+  cursor to the end of the document (no wraparound); with an active selection the scope
+  is the selected block (`Block replace: `), and the selection ends while replacing. At
+  each match row 25 asks `Replace? (y)es (n)o (a)ll  Esc=stop` (after a short pause; keys
+  typed ahead do not answer it):
+  - `y` replaces this match and continues; `n` skips it; Esc stops;
+  - `a` (Replace All) first counts the remaining matches in the scope, then checks the
+    capacity and asks a fresh question `Replace k occurrences? (y/n)` (or `Replace k of n
+    matches? (y/n)` when some matches already equal the replacement). Only a `y` typed
+    after that question confirms; nothing changes before it. If the result would exceed
+    131 072 B: `REPLACE REFUSED: DOCUMENT FULL (NEEDS n B)` and nothing changes. Esc
+    during the count gives `REPLACE ALL CANCELLED`. The confirmed replacement itself
+    cannot be interrupted.
+  - Results: `REPLACED n`, `NOTHING REPLACED`, `NOT FOUND: <text>`, `NO CHANGE NEEDED`,
+    `, n UNCHANGED` for matches whose bytes already equal the replacement, `STOPPED:
+    DOCUMENT FULL` (interactive `y` that does not fit).
+  - When nothing was changed, the cursor, view and any selection are restored exactly.
+- Search and replacement texts are printable ASCII; matching is byte-exact apart from the
+  optional ASCII A–Z/a–z case folding. Line breaks cannot be searched for.
+- **Help:** the built-in help (F1/Ctrl+G) has a FIND AND REPLACE section.
+- **Hardware timings** (MC68010 10 MHz, 128 KiB documents in RAM; see the checkpoint): an
+  unsuccessful search of 131 008 B takes ≈ 2.6 s; Replace All of 1 163 occurrences took
+  ≈ 5–8 s after the confirmation (manual, approximate); counting 131 072 single-byte
+  matches takes ≈ 19.6 s.
 
 ## Gap buffer and capacity
 
@@ -201,6 +253,9 @@ make -C code/software/kilo68k/tests test-dir-eod sanitize-dir-eod
 make -C code/software/kilo68k/tests test-block sanitize-block
 make -C code/software/kilo68k/tests test-block-keys sanitize-block-keys
 make -C code/software/kilo68k/tests test-block-ui sanitize-block-ui
+make -C code/software/kilo68k/tests test-find sanitize-find
+make -C code/software/kilo68k/tests test-find-rx sanitize-find-rx
+make -C code/software/kilo68k/tests test-find-ui sanitize-find-ui
 ```
 
 The library-based host tests compile sdfat with `FATFS_DIR_EOD=1` by default;
@@ -353,6 +408,15 @@ validation (H3-C1–C10, DIAG1, CAP128) applies only to KM23R3.
 - Ordinary cursor movement redraws the full frame; selection movement (partial redraw)
   feels noticeably more responsive on the hardware.
 - The document content cannot be checked with a checksum inside the editor.
+- Find/Replace (Stage 5): ASCII only, no regular expressions, no line breaks in the
+  search text, at most 64 characters per text; no undo for Replace. Searches and Replace
+  All block the editor for seconds on large documents (Esc stops a search or a count, not
+  a confirmed Replace All). While counting very many short matches (e.g. 131 072
+  single-byte matches) the serial input is checked only about every 2.4 ms (estimated;
+  emulator ≈ 2.2–2.4 ms), longer than the DUART buffers at 38 400 baud, so keys typed
+  at full speed meanwhile can be lost. They are discarded anyway; at worst a split
+  escape sequence acts as Esc and cancels the count harmlessly. Not observed in the
+  hardware test; a lighter count loop is a Stage 6B candidate.
 
 ---
 

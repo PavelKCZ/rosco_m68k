@@ -25,6 +25,9 @@ struct lineedit {
  * prefill. The cursor is placed at the end. */
 void lineedit_init(struct lineedit *l, char *text, unsigned int capacity,
                    unsigned int width, const char *prefill);
+/* Stage 5C: change the view width (>= LINEEDIT_MIN_WIDTH); the text and
+ * cursor stay, the view is adjusted to keep the cursor visible. */
+void lineedit_set_width(struct lineedit *l, unsigned int width);
 /* Apply one key: printable insert at the cursor (ignored when full), Left,
  * Right, Home, End, Backspace, Delete, Ctrl-U (KEY_CLEAR) clears. Returns 1
  * if the text or cursor changed, 0 for a no-op or an unhandled key. */

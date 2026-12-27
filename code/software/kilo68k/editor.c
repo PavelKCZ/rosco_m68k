@@ -125,7 +125,12 @@ static int state_valid(const struct editor *e) {
         e->coloff <= e->cx && e->cx - e->coloff < EDITOR_COLS &&
         e->rowoff <= e->cy && e->cy - e->rowoff < EDITOR_TEXT_ROWS &&
         e->top_start <= e->line_start && e->diagnostic <= EDITOR_DIAG_DOCUMENT_FULL &&
-        anchor_valid(e, length);
+        anchor_valid(e, length) &&
+        /* Stage 5B: a match highlight lies inside the text and never
+         * coexists with a selection. */
+        (!e->match_active || (e->match_active == 1 && !e->sel_active &&
+            e->match_len >= 1 && e->match_off <= length &&
+            e->match_len <= length - e->match_off));
 }
 
 static void reset_state(struct editor *e) {
@@ -136,6 +141,8 @@ static void reset_state(struct editor *e) {
     e->sel_active = 0;
     e->anchor_off = e->anchor_line = e->anchor_col = 0;
     e->anchor_line_start = e->anchor_line_length = 0;
+    e->match_active = 0;
+    e->match_off = e->match_len = 0;
 }
 
 int editor_init(struct editor *e, char *storage, uint32_t capacity) {
@@ -432,6 +439,7 @@ int editor_key(struct editor *e, int key) {
         if (modified) {
             e->dirty = 1;
             ++e->edits;
+            e->match_active = 0;            /* Stage 5B: offsets are stale */
         }
         e->diagnostic = EDITOR_DIAG_READY;
         if (update_offsets(e) < 0) return -1;
@@ -536,6 +544,7 @@ int editor_check_state(const struct editor *e) { return state_valid(e) ? 0 : -1;
 int editor_select_begin(struct editor *e) {
     if (!state_valid(e)) return -1;
     if (e->sel_active) return 0;            /* D1: never re-anchor */
+    e->match_active = 0;                    /* Stage 5B: never both */
     e->anchor_off = cursor_offset(e);
     e->anchor_line = e->cy;
     e->anchor_col = e->cx;
@@ -565,6 +574,7 @@ int editor_select_all(struct editor *e) {
     e->anchor_line_start = 0;
     e->anchor_line_length = first_end;
     e->sel_active = 1;
+    e->match_active = 0;                    /* Stage 5B: never both */
     e->cy = e->line_count - 1U;
     e->line_start = last_start;
     e->line_length = length - last_start;
@@ -661,6 +671,7 @@ int editor_delete_selection(struct editor *e) {
     cancel_selection(e);
     e->dirty = 1;
     ++e->edits;
+    e->match_active = 0;
     e->diagnostic = EDITOR_DIAG_READY;
     /* The cursor never moves below the old cursor. If its line is above the
      * view, update_offsets resets the top to the cursor line; otherwise the
@@ -708,9 +719,188 @@ int editor_insert_block(struct editor *e, const char *data, uint32_t count) {
     }
     e->dirty = 1;
     ++e->edits;
+    e->match_active = 0;
     e->diagnostic = EDITOR_DIAG_READY;
     if (update_offsets(e) < 0) return -1;
     return 1;
+}
+
+/* ---- Stage 5B EDIT-FIND/REPLACE core ---- */
+
+int editor_set_match(struct editor *e, uint32_t offset, uint32_t length) {
+    uint32_t total;
+    if (!state_valid(e) || e->sel_active) return -1;
+    total = editor_length(e);
+    if (!length || offset > total || length > total - offset) return -1;
+    e->match_active = 1;
+    e->match_off = offset;
+    e->match_len = length;
+    return 1;
+}
+
+int editor_clear_match(struct editor *e) {
+    int was = e->match_active != 0;
+    e->match_active = 0;
+    e->match_off = e->match_len = 0;
+    return was;
+}
+
+/* Number of '\n' in [from, to) and the offset of the last one (valid when
+ * the count is non-zero). Segment-wise; RX is serviced after every
+ * EDITOR_SCAN_SERVICE_BYTES examined bytes while bytes remain. */
+static int count_lf(const struct editor *e, uint32_t from, uint32_t to,
+                    uint32_t *count, uint32_t *last) {
+    uint32_t budget = EDITOR_SCAN_SERVICE_BYTES;
+    *count = 0;
+    while (from < to) {
+        const char *p;
+        uint32_t n, i;
+        if (from < e->gap_start) {
+            p = e->text;
+            n = (to < e->gap_start ? to : e->gap_start) - from;
+        } else {
+            p = e->text + gap_size(e);
+            n = to - from;
+        }
+        if (n > budget) n = budget;
+        for (i = 0; i < n; ++i)
+            if (p[from + i] == '\n') { ++*count; *last = from + i; }
+        from += n;
+        budget -= n;
+        if (!budget) {
+            if (from < to && terminal_service_rx() < 0) return -1;
+            budget = EDITOR_SCAN_SERVICE_BYTES;
+        }
+    }
+    return 0;
+}
+
+int editor_goto_offset(struct editor *e, uint32_t offset) {
+    uint32_t length, cur, lines, last = 0, start, end;
+    if (!state_valid(e)) return -1;
+    length = editor_length(e);
+    if (offset > length) return -1;
+    cur = cursor_offset(e);
+    if (offset == cur) return 0;
+    if (offset > cur) {
+        /* Line breaks passed between the cursor and the target. */
+        if (count_lf(e, cur, offset, &lines, &last) < 0) return -1;
+        start = lines ? last + 1U : e->line_start;
+        e->cy += lines;
+    } else {
+        if (count_lf(e, offset, cur, &lines, &last) < 0) return -1;
+        e->cy -= lines;
+        if (!lines) start = e->line_start;
+        else if (terminal_service_rx() < 0 || find_bol(e, offset, &start) < 0) return -1;
+    }
+    /* The end of the target line: unchanged when it is the cursor line. */
+    if (start == e->line_start) end = e->line_start + e->line_length;
+    else if (terminal_service_rx() < 0 || find_eol(e, offset, &end) < 0) return -1;
+    e->line_start = start;
+    e->line_length = end - start;
+    e->cx = offset - start;
+    if (update_offsets(e) < 0) return -1;
+    return 1;
+}
+
+int editor_splice(struct editor *e, uint32_t at, uint32_t count,
+                  const char *replacement, uint32_t rcount, int cursor_after) {
+    uint32_t length, i, cur, line_end;
+    int identical, on_line;
+    if (!state_valid(e) || e->sel_active || (!replacement && rcount)) return -1;
+    length = editor_length(e);
+    if (at > length || count > length - at || count > EDITOR_SPLICE_MAX ||
+        rcount > EDITOR_SPLICE_MAX) return -1;
+    /* Validation (text unchanged): RX is serviced after every
+     * EDITOR_MOVE_SERVICE_BYTES examined bytes, as in the copies below. */
+    for (i = 0; i < rcount; ++i) {
+        if (!printable(replacement[i])) return -1;
+        if ((i + 1U) % EDITOR_MOVE_SERVICE_BYTES == 0 && terminal_service_rx() < 0) return -1;
+    }
+    /* At most EDITOR_SPLICE_MAX bytes; no line break may be replaced. */
+    identical = rcount == count;
+    for (i = 0; i < count; ++i) {
+        char c = byte_at(e, at + i);
+        if (c == '\n') return -1;
+        if (identical && c != replacement[i]) identical = 0;
+        if ((i + 1U) % EDITOR_MOVE_SERVICE_BYTES == 0 && terminal_service_rx() < 0) return -1;
+    }
+    line_end = e->line_start + e->line_length;
+    on_line = at >= e->line_start && at + count <= line_end;
+    if (cursor_after && !on_line) return -1;
+    if (identical) return 0;                /* nothing would change */
+    if (rcount > count && rcount - count > e->capacity - length) {
+        e->diagnostic = EDITOR_DIAG_DOCUMENT_FULL;
+        return EDITOR_INSERT_FULL;
+    }
+    cur = cursor_offset(e);
+    if (move_gap(e, at) < 0) return -1;
+    if (rcount <= gap_size(e)) {
+        /* Copy into the gap first; the text changes only at the commit. */
+        for (i = 0; i < rcount; ++i) {
+            e->text[e->gap_start + i] = replacement[i];
+            if ((i + 1U) % EDITOR_MOVE_SERVICE_BYTES == 0 && i + 1U < rcount &&
+                terminal_service_rx() < 0) return -1;
+        }
+        e->gap_end += count;
+    } else {
+        /* Nearly full: the deleted bytes provide the room. */
+        e->gap_end += count;
+        for (i = 0; i < rcount; ++i) {
+            e->text[e->gap_start + i] = replacement[i];
+            if ((i + 1U) % EDITOR_MOVE_SERVICE_BYTES == 0 && i + 1U < rcount &&
+                terminal_service_rx() < 0) return -1;
+        }
+    }
+    e->gap_start += rcount;
+    /* O(1) bookkeeping; the line structure is unchanged (no '\n'). A range
+     * before the start of a line ends before its preceding '\n'. */
+    if (at < e->top_start) e->top_start = e->top_start - count + rcount;
+    if (at < e->line_start) {
+        e->line_start = e->line_start - count + rcount;
+    } else if (on_line) {
+        e->line_length = e->line_length - count + rcount;
+        if (cursor_after) e->cx = at - e->line_start + rcount;
+        else if (cur >= at + count) e->cx = e->cx - count + rcount;
+        else if (cur > at) e->cx = at - e->line_start;
+    }
+    e->dirty = 1;
+    ++e->edits;
+    e->match_active = 0;
+    e->diagnostic = EDITOR_DIAG_READY;
+    if (update_offsets(e) < 0) return -1;
+    return 1;
+}
+
+void editor_mark_save(const struct editor *e, struct editor_mark *m) {
+    m->cy = e->cy; m->cx = e->cx;
+    m->line_start = e->line_start; m->line_length = e->line_length;
+    m->rowoff = e->rowoff; m->coloff = e->coloff; m->top_start = e->top_start;
+    m->anchor_off = e->anchor_off; m->anchor_line = e->anchor_line;
+    m->anchor_col = e->anchor_col; m->anchor_line_start = e->anchor_line_start;
+    m->anchor_line_length = e->anchor_line_length;
+    m->edits = e->edits;
+    m->sel_active = e->sel_active;
+    m->diagnostic = e->diagnostic;
+}
+
+int editor_mark_restore(struct editor *e, const struct editor_mark *m) {
+    struct editor t;
+    if (!state_valid(e) || m->edits != e->edits) return -1;
+    t = *e;
+    t.cy = m->cy; t.cx = m->cx;
+    t.line_start = m->line_start; t.line_length = m->line_length;
+    t.rowoff = m->rowoff; t.coloff = m->coloff; t.top_start = m->top_start;
+    t.anchor_off = m->anchor_off; t.anchor_line = m->anchor_line;
+    t.anchor_col = m->anchor_col; t.anchor_line_start = m->anchor_line_start;
+    t.anchor_line_length = m->anchor_line_length;
+    t.sel_active = m->sel_active;
+    t.diagnostic = m->diagnostic;
+    t.match_active = 0;
+    t.match_off = t.match_len = 0;
+    if (!state_valid(&t)) return -1;
+    *e = t;
+    return 0;
 }
 
 static int append(const char *data, unsigned int count) {
@@ -823,7 +1013,7 @@ static int cup(unsigned int row, unsigned int column) {
 static char shown[25][ROW_STORE];
 static unsigned char shown_length[25];
 static int shown_valid;
-static uint8_t shown_selection;
+static uint8_t shown_selection;        /* Stage 5B: a selection or a match */
 static uint32_t shown_rowoff, shown_coloff, shown_edits, shown_capacity;
 static const char *shown_text;
 static unsigned int row_offset[25], row_bytes[25];
@@ -883,12 +1073,14 @@ int editor_render(const struct editor *e) {
     screen_column = (unsigned int)(e->cx - e->coloff) + 1U;
     if (terminal_service_rx() < 0) return -1;
     editor_selection(e, &sel_start, &sel_length);
+    /* Stage 5B: a match highlight uses the same range (never both). */
+    if (e->match_active) { sel_start = e->match_off; sel_length = e->match_len; }
     sel_end = sel_start + sel_length;
     /* Stage 4C (D8): a partial frame only around selection changes, and
      * only when the shown rows can be trusted and the document and view are
      * those of the last frame. Everything else is a full frame, exactly as
      * before Stage 4. */
-    partial = shown_valid && (e->sel_active || shown_selection) &&
+    partial = shown_valid && (e->sel_active || e->match_active || shown_selection) &&
         shown_text == e->text && shown_capacity == e->capacity &&
         shown_edits == e->edits && shown_rowoff == e->rowoff && shown_coloff == e->coloff;
     frame_length = 0;
@@ -971,6 +1163,8 @@ int editor_render(const struct editor *e) {
         if (literal("DOCUMENT FULL") < 0) return -1;
     } else if (e->sel_active) {
         if (literal("SEL ") < 0 || decimal(sel_length) < 0 || literal(" B") < 0) return -1;
+    } else if (e->match_active) {
+        if (literal("MATCH") < 0) return -1;
     } else if (literal("READY") < 0) return -1;
     if (row_done(23U, begin, partial) < 0) return -1;
     /* One service covers both after status and before warning. */
@@ -1015,7 +1209,7 @@ int editor_render(const struct editor *e) {
         shown_length[s] = (unsigned char)row_bytes[s];
     }
     shown_valid = 1;
-    shown_selection = e->sel_active;
+    shown_selection = e->sel_active || e->match_active;
     shown_text = e->text;
     shown_capacity = e->capacity;
     shown_edits = e->edits;

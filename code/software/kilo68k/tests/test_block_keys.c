@@ -162,6 +162,16 @@ int main(void) {
     assert(n == 1 && ev[0] == KEY_MARK);
     printf("test-block-keys (production): Ctrl-Y/Ctrl-L ignored\n");
 #endif
+    /* Stage 5C: Find/Replace keys and F3 in every configuration; Ctrl-K and
+     * Ctrl-Z stay ignored; an F3 split by a pause is still F3. */
+    RUN(6, 14, 16, 5, 9, 11, 26, 27, 'O', 'R', 27, '[', '1', '3', '~', 27, '[', '1', GAP, '3', '~');
+    assert(n == 7 && ev[0] == KEY_FIND && ev[1] == KEY_FIND_NEXT && ev[2] == KEY_FIND_PREV &&
+           ev[3] == KEY_REPLACE && ev[4] == KEY_TAB && ev[5] == KEY_FIND_NEXT &&
+           ev[6] == KEY_FIND_NEXT);
+    /* other function keys and CSI 13 with other finals are not F3 */
+    RUN(27, 'O', 'Q', 27, '[', '1', '3', ';', '2', '~', 27, '[', '1', '2', '~', 'z');
+    assert(n == 1 && ev[0] == 'z');
+    printf("test-block-keys: Ctrl-F/N/P/E, Tab, F3 (SS3 R, CSI 13~) mapped\n");
     printf("test-block-keys: OK\n");
     return 0;
 }

@@ -373,11 +373,12 @@ static const char warning_dirty[] = "NEW TEXT (NOT SAVED) - ^W save as  ^O open 
 static void test_decoding(void) {
     int k;
     reset();
-    push(CTRL_O); push(CTRL_U); push(0x0E); push(0x16); push(CTRL_Q);
+    push(CTRL_O); push(CTRL_U); push(0x0B); push(0x0E); push(0x16); push(CTRL_Q);
     assert(terminal_open() == 0);
     assert(terminal_read_key(&k) == 1 && k == KEY_OPEN);
     assert(terminal_read_key(&k) == 1 && k == KEY_CLEAR);
     assert(terminal_read_key(&k) == 0);                 /* other controls stay ignored */
+    assert(terminal_read_key(&k) == 1 && k == KEY_FIND_NEXT); /* Stage 5C: Ctrl-N */
     assert(terminal_read_key(&k) == 1 && k == KEY_PASTE); /* Stage 4C: Ctrl-V */
     assert(terminal_read_key(&k) == 1 && k == KEY_QUIT);
     assert(terminal_close(0) == 0);

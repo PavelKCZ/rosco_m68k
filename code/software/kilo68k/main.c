@@ -7,6 +7,7 @@
 #include "help.h"
 #include "save.h"
 #include "block.h"
+#include "findcmd.h"
 #include "terminal.h"
 #include "perf.h"
 
@@ -75,6 +76,7 @@ int kmain(void) {
             /* FIO-SAVE I4: recover; no queued command survives (FIFO emptied) */
             terminal_overrun_ack();
             editor_set_message(&document, "INPUT OVERRUN: SOME KEYS WERE LOST; TEXT KEPT", 0);
+            editor_clear_match(&document);  /* Stage 5C */
             editor_render_invalidate();
             if (editor_render(&document) < 0) goto cleanup;
             continue;
@@ -85,8 +87,19 @@ int kmain(void) {
             if (input == TERMINAL_INPUT_EVENT) {
                 int result;
                 /* Stage 4C: Esc without a selection does nothing (no
-                 * message change), as before Stage 4. */
-                if (key == KEY_ESCAPE && !document.sel_active) goto next;
+                 * message change), as before Stage 4. Stage 5C: unless it
+                 * clears a match highlight; Tab outside the Find/Replace
+                 * prompts is ignored like before (no message change). */
+                if (key == KEY_TAB) goto next;
+                if (key == KEY_ESCAPE && !document.sel_active && !document.match_active) goto next;
+                /* Stage 5C: every key event other than Find Next/Previous
+                 * and Help ends a match highlight before it acts. */
+                if (document.match_active && key != KEY_FIND_NEXT &&
+                    key != KEY_FIND_PREV && key != KEY_HELP) {
+                    editor_clear_match(&document);
+                    dirty = 1;
+                    if (key == KEY_ESCAPE) goto next;
+                }
                 if (key == KEY_QUIT) {
                     int q;
                     editor_render_invalidate();
@@ -121,6 +134,20 @@ int kmain(void) {
                 if (document.message) {
                     editor_set_message(&document, NULL, 0);
                     dirty = 1;
+                }
+                /* Stage 5C: Find/Replace commands are barriers; their
+                 * operations consume the input that arrives meanwhile. A
+                 * failure (-1) is fatal: the editor never continues. */
+                if (findcmd_key(key)) {
+                    int status = findcmd_run(&document, key);
+                    if (status < 0) goto cleanup;
+                    if (status > 0) {               /* Ctrl-Q in a prompt */
+                        int q = quit_check();
+                        if (q < 0) goto cleanup;
+                        if (q > 0) { failed = 0; goto cleanup; }
+                    }
+                    dirty = 1;
+                    break;
                 }
                 /* O2: Open is a barrier; it ends the batch, consumes its own
                  * input and discards what arrived during the blocking read. */
@@ -224,6 +251,7 @@ int kmain(void) {
                 /* FIO-SAVE I4: abort the batch; recover with a full redraw */
                 terminal_overrun_ack();
                 editor_set_message(&document, "INPUT OVERRUN: SOME KEYS WERE LOST; TEXT KEPT", 0);
+                editor_clear_match(&document);  /* Stage 5C */
                 editor_render_invalidate();
                 dirty = 1;
                 break;

@@ -131,10 +131,148 @@ static int pump_rx(void) {
     return 0;
 }
 
+/* ---- Stage 5B: operation-scoped input mode (see terminal.h) ---- */
+enum op_state { OP_IDLE, OP_ESC, OP_SEQ, OP_QUIET, OP_HOLD };
+static int op_active, op_mode, op_cancel;
+static enum op_state op_state;
+static uint32_t op_since;               /* clock of the last ESC/quiet byte */
+static uint32_t (*op_clock)(void);
+#ifdef KILO_PERF
+uint32_t terminal_op_services, terminal_op_empty;
+#endif
+
+int terminal_op_active(void) { return op_active; }
+int terminal_op_cancelled(void) { return op_active && op_cancel; }
+
+/* The parser's rules for the bytes it would see (parse_byte): HOLD ignores
+ * everything; Ctrl-Q never changes the state; ESC always (re)starts a
+ * sequence; ESC [ / ESC O run to a final byte 0x40-0x7E; another ESC family
+ * is quiet until an idle gap. Every byte is dropped. */
+static void op_feed(unsigned char c, uint32_t now) {
+    if (op_state == OP_HOLD) { op_since = now; return; }
+    if (c == 17) return;
+    if (c == 27) { op_state = OP_ESC; op_since = now; return; }
+    if (op_state == OP_ESC) {
+        if (c == '[' || c == 'O') op_state = OP_SEQ;
+        else { op_state = OP_QUIET; op_since = now; }
+    } else if (op_state == OP_SEQ) {
+        if (c >= 0x40 && c <= 0x7e) op_state = OP_IDLE;
+    } else if (op_state == OP_QUIET) op_since = now;
+}
+
+/* An idle gap of TERMINAL_OP_ESC_TICKS ends ESC (a lone Esc: cancellation
+ * in scan mode), quiet and hold, as a timed-read timeout does in the parser.
+ * Unsigned subtraction keeps the comparison valid across clock wraparound. */
+static void op_idle(uint32_t now) {
+    if (op_state != OP_ESC && op_state != OP_QUIET && op_state != OP_HOLD) return;
+    if ((uint32_t)(now - op_since) < TERMINAL_OP_ESC_TICKS) return;
+    if (op_state == OP_ESC && op_mode == TERMINAL_OP_SCAN) op_cancel = 1;
+    op_state = OP_IDLE;
+}
+
+int terminal_op_service(void) {
+    unsigned int i;
+    if (!op_active || !ready || transport_error) return -1;
+#ifdef KILO_PERF
+    ++terminal_op_services;
+#endif
+    for (i = 0; i < RX_PUMP_LIMIT; ++i) {
+        unsigned char c;
+        int n;
+#ifdef KILO_D07_ENABLED
+        n = diagnostic_read(&c, D07_PUMP);
+#else
+        n = rosco_termios_read(0, &c, 1);
+#endif
+        if (n == 0) {
+#ifdef KILO_PERF
+            if (!i) ++terminal_op_empty;
+#endif
+            break;
+        }
+        if (n != 1) {
+            transport_error = 1;
+#ifdef KILO_D07_ENABLED
+            d07_error();
+#endif
+            return -1;
+        }
+        DIAG_COUNT(rx_poll);
+        op_feed(c, op_clock());
+    }
+    op_idle(op_clock());
+    return 0;
+}
+
+int terminal_op_begin(int mode, uint32_t (*clock)(void)) {
+    uint32_t now;
+    if (!ready || transport_error || op_active || !clock ||
+        (mode != TERMINAL_OP_SCAN && mode != TERMINAL_OP_DISCARD)) return -1;
+    if (tcsetattr(0, TCSANOW, &polling_raw) < 0) {
+        (void)tcsetattr(0, TCSANOW, &timed_raw);
+        transport_error = 1;
+#ifdef KILO_D07_ENABLED
+        d07_error();
+#endif
+        return -1;
+    }
+    op_clock = clock;
+    now = clock();
+    op_mode = mode;
+    op_cancel = 0;
+    op_since = now;
+    /* The parser state and the queued bytes, in arrival order. */
+    switch (state) {
+    case ESCAPE: op_state = OP_ESC; break;
+    case CSI: case SS3: case DISCARD: op_state = OP_SEQ; break;
+    case QUIET: op_state = OP_QUIET; break;
+    case HOLD: op_state = OP_HOLD; break;
+    default: op_state = OP_IDLE; break;
+    }
+    while (rx_count) {
+        op_feed(rx_fifo[rx_head], now);
+        rx_head = (rx_head + 1U) % RX_CAPACITY;
+        --rx_count;
+    }
+    rx_head = 0;
+    state = INPUT;
+    used = 0;
+    op_active = 1;
+    return 0;
+}
+
+int terminal_op_end(void) {
+    int failed = 0;
+    if (!op_active) return -1;
+    op_active = 0;
+    op_cancel = 0;
+    /* Hand the scanner state back: a pending ESC is resolved by the next
+     * timed read; the rest of a sequence is swallowed by DISCARD. */
+    switch (op_state) {
+    case OP_ESC: state = ESCAPE; break;
+    case OP_SEQ: state = DISCARD; break;
+    case OP_QUIET: state = QUIET; break;
+    case OP_HOLD: state = HOLD; break;
+    default: state = INPUT; break;
+    }
+    used = 0;
+    if (!ready || transport_error) failed = 1;
+    if (ready && tcsetattr(0, TCSANOW, &timed_raw) < 0) {
+        failed = 1;
+        transport_error = 1;
+#ifdef KILO_D07_ENABLED
+        d07_error();
+#endif
+    }
+    return failed ? -1 : 0;
+}
+
 int terminal_service_rx(void) {
     int failed = 0;
     /* Called by the frame builder and between batch inputs, never inside
      * TX or cleanup. All public successful operations leave timed raw mode. */
+    /* Stage 5B: inside an operation only pump into the scanner. */
+    if (op_active) return terminal_op_service();
     if (!ready || transport_error) return -1;
     if (tcsetattr(0, TCSANOW, &polling_raw) < 0) failed = 1;
     if (!failed && pump_rx() < 0) failed = 1;
@@ -164,7 +302,7 @@ int terminal_service_discard(void *context) {
 
 int terminal_discard_input(void) {
     unsigned int round;
-    if (!ready || transport_error) return -1;
+    if (!ready || transport_error || op_active) return -1;
     for (round = 0; round < TERMINAL_DISCARD_ROUNDS; ++round) {
         rx_head = rx_count = 0;
         if (terminal_service_rx() < 0) return -1;
@@ -178,7 +316,7 @@ int terminal_discard_input(void) {
 
 int terminal_write(const char *data, unsigned int count) {
     int failed = 0;
-    if (!ready || transport_error) return -1;
+    if (!ready || transport_error || op_active) return -1;
     if (count == 0) return 0;
     if (tcsetattr(0, TCSANOW, &polling_raw) < 0) failed = 1;
     if (!failed && pump_rx() < 0) failed = 1;
@@ -210,6 +348,7 @@ static int message(const char *s) {
 int terminal_open(void) {
     state = INPUT;
     overrun_pending = 0;
+    op_active = op_cancel = 0;
     used = 0;
     bound = have_saved = ready = transport_error = 0;
     rx_head = rx_count = 0;
@@ -245,6 +384,7 @@ int terminal_close_text(int failed, const char *text) {
     if (result) d07_error();
 #endif
     ready = 0;
+    op_active = 0;                      /* Stage 5B: the saved mode is restored below */
     int restored = 0;
     if (bound) {
         /* Try every cleanup step even when a preceding write failed. */
@@ -279,6 +419,10 @@ static int decode(void) {
     if (state == SS3 && used == 1 && sequence[0] == 'P') return KEY_HELP;
     if (state == CSI && used == 3 && sequence[0] == '1' && sequence[1] == '1' &&
         sequence[2] == '~') return KEY_HELP;
+    /* Stage 5C: F3 is SS3 R (VT100, Tera Term) or CSI 13~ (PuTTY, xterm R6). */
+    if (state == SS3 && used == 1 && sequence[0] == 'R') return KEY_FIND_NEXT;
+    if (state == CSI && used == 3 && sequence[0] == '1' && sequence[1] == '3' &&
+        sequence[2] == '~') return KEY_FIND_NEXT;
     if (state == CSI && used == 2 && sequence[1] == '~') {
         switch (sequence[0]) {
         case '1': case '7': return KEY_HOME;
@@ -332,6 +476,11 @@ static enum terminal_input_result parse_byte(unsigned char c, int *key) {
         else if (c == 3) *key = KEY_COPY;     /* Stage 4: Ctrl-C */
         else if (c == 24) *key = KEY_CUT;     /* Stage 4: Ctrl-X */
         else if (c == 22) *key = KEY_PASTE;   /* Stage 4: Ctrl-V */
+        else if (c == 6) *key = KEY_FIND;     /* Stage 5C: Ctrl-F */
+        else if (c == 14) *key = KEY_FIND_NEXT; /* Stage 5C: Ctrl-N */
+        else if (c == 16) *key = KEY_FIND_PREV; /* Stage 5C: Ctrl-P */
+        else if (c == 5) *key = KEY_REPLACE;  /* Stage 5C: Ctrl-E */
+        else if (c == 9) *key = KEY_TAB;      /* Stage 5C: Tab */
         else if (c >= 32 && c <= 126) *key = c;
     } else if (state == ESCAPE) {
         if (c == '[') state = CSI;
@@ -358,7 +507,8 @@ static enum terminal_input_result read_input(int *key, int polling) {
     unsigned char c;
     int n = 0;
     *key = KEY_NONE;
-    if (!ready || transport_error) return TERMINAL_INPUT_ERROR;
+    /* Stage 5B: no prompt input inside an operation (not latched) */
+    if (!ready || transport_error || op_active) return TERMINAL_INPUT_ERROR;
     /* FIO-SAVE I4: reported (without consuming input) until acknowledged */
     if (overrun_pending) return TERMINAL_INPUT_OVERRUN;
     if (rx_count) {

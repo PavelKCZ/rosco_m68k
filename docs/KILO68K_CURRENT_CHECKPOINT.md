@@ -4,15 +4,15 @@ Living status document, updated in place at milestones (see `AGENTS.md`, "Sessio
 Older `docs/KILO_*_CHECKPOINT.md` files and the resume documents in `/home/pavelk/rosco/` are
 historical records.
 
-Last update: 2026-12-22, Stage 4 EDIT-BLOCK complete: host, emulator and owner-operated hardware validation of KILOS4C.BIN passed (all 8 hardware groups); committed together with this checkpoint update. Stage 6A is closed (`f3a4a04`). Next: Stage 5 EDIT-FIND/REPLACE (not started). Mandatory constraints ARCH-PWR-01 and ARCH-MEDIA-01 below.
+Last update: 2026-12-27, Stage 5 EDIT-FIND/REPLACE complete: host, emulator and owner-operated hardware validation (Stage 5E) of K5DR1.BIN passed; committed together with this checkpoint update. Stage 4 is complete (`e13f088`), Stage 6A is closed (`f3a4a04`). Next: Stage 6B FINAL PERFORMANCE AND REGRESSION (not started). Mandatory constraints ARCH-PWR-01 and ARCH-MEDIA-01 below.
 
 ## Baseline
 
-- Branch `feature/kilo-editor`: the Stage 4 commit on top of `f3a4a04` (Stage 6A.5 E0),
-  `6ddb1ba` (Stage 6A.1 instrumentation), `85191c4` (Stage 3), `bb35680` (Stage 2),
-  `14f434c` (Stage 1), `fcb150b` (instructions) and `35d7f71` (Save As).
-- Current hardware-tested image: **KILOS4C.BIN** (Stage 4, below). Previous production
-  baseline: **K64E0P.BIN** (`f3a4a04`, Stage 6A.5). Earlier: KILOS3.BIN (Stage 3),
+- Branch `feature/kilo-editor`: the Stage 5 commit on top of `e13f088` (Stage 4),
+  `f3a4a04` (Stage 6A.5 E0), `6ddb1ba` (Stage 6A.1 instrumentation), `85191c4` (Stage 3),
+  `bb35680` (Stage 2), `14f434c` (Stage 1), `fcb150b` (instructions) and `35d7f71` (Save As).
+- Current hardware-tested image: **K5DR1.BIN** (Stage 5, below). Previous: **KILOS4C.BIN**
+  (Stage 4), **K64E0P.BIN** (`f3a4a04`, Stage 6A.5). Earlier: KILOS3.BIN (Stage 3),
   KILOS2R1.BIN (Stage 2), KILOS1.BIN (Stage 1), KILOR2.BIN (FIO-SAVE I6 validation).
 - Production build: libraries and Kilo68k with `EXTRA_CFLAGS="-g -O2 -DFATFS_DIR_EOD=1"`
   (README "Build and run").
@@ -20,8 +20,9 @@ Last update: 2026-12-22, Stage 4 EDIT-BLOCK complete: host, emulator and owner-o
   (Ctrl-W; Ctrl-S on an unnamed document), path editing with a cursor (Stage 1), built-in
   help (F1 or Ctrl-G, Esc closes; Stage 2), Ctrl-S verified replacement of the named file
   (Stage 3), FAT end-of-directory termination (Stage 6A.5), block selection with an
-  internal 128 KiB clipboard and PgUp/PgDn (Stage 4). Rename, delete and truncate are not
-  implemented.
+  internal 128 KiB clipboard and PgUp/PgDn (Stage 4), Find/Next/Previous and Replace with
+  Replace All (Ctrl-F, Ctrl-N/F3, Ctrl-P, Ctrl-E; Stage 5). Rename, delete and truncate are
+  not implemented.
 
 ## Stage 1 — UI-LINEEDIT (complete)
 
@@ -399,21 +400,37 @@ name in a subdirectory, Save As about 5 s.) No root cause is established.
 - Large block operations take seconds and block the editor; no undo (hardware, LARGE.TXT
   119 813 B, manual: Copy ≈ 4 s, Cut ≈ 3 s, Paste ≈ 4 s; see Stage 4).
 - Ordinary cursor navigation redraws the full frame (possible Stage 6B improvement).
+- Find/Replace (Stage 5): ASCII only, no regular expressions or line breaks in the search
+  text, at most 64 characters; no undo. Searches and Replace All block the editor for
+  seconds on 128 KiB documents; a confirmed Replace All cannot be interrupted. **Dense
+  count RX interval (accepted for 1.0, owner 2026-12-22):** while counting very many short
+  matches the operation services RX only every ≈ 2.2–2.4 ms (emulator; hardware estimate
+  ≈ 2.4 ms), above the ≈ 0.8–1 ms the DUART buffers at 38 400 baud, so keys typed at full
+  speed during such a count can be lost (they are discarded anyway; at worst a split
+  escape sequence cancels the count harmlessly). Not observed in Stage 5E. Not a
+  full-line-rate DUART qualification. Improvement deferred to Stage 6B.
+- B-R1 (accepted deviation): input already queued when a search or count starts is
+  consumed (discarded) by that operation.
 - See `AGENTS.md` "Known limitations". Stages 1 and 2 add none; the confirmation prompts
   (`Discard changes?`, quit, mixed line endings) still redraw the full frame (rare).
 - `code/software/kilo68k/README.md` does not yet describe Save As or the new prompt keys
   (Stage 7).
 
-## Next — revised roadmap (owner decision, 2026-12-17; status 2026-12-22)
+## Next — revised roadmap (owner decision, 2026-12-17; status 2026-12-27)
 
 File-I/O performance came before further editing features. Stage identifiers are kept;
 execution order:
 1. Stage 6A — FILE I/O PERFORMANCE AND FILESYSTEM ARCHITECTURE: **closed** (E0 committed
    as `f3a4a04`; directory-sector cache preserved outside the repository, deferred).
-2. Stage 4 — EDIT-BLOCK: **complete** (below).
-3. **Stage 5 — EDIT-FIND/REPLACE** (next; not started; scope to be agreed).
-4. Stage 6B — FINAL PERFORMANCE AND REGRESSION (candidate: partial redraw for ordinary
-   cursor navigation, see Stage 4).
+2. Stage 4 — EDIT-BLOCK: **complete** (`e13f088`, below).
+3. Stage 5 — EDIT-FIND/REPLACE: **complete** (below).
+4. **Stage 6B — FINAL PERFORMANCE AND REGRESSION** (next; not started; scope to be agreed
+   by the owner). Candidates (not approved): a lighter dense-count loop for short
+   patterns (preferred) or weighted step accounting (fallback); high-count Replace All
+   cost; the second walk for cursor positioning after a far match; partial redraw for
+   ordinary cursor navigation (see Stage 4); operation-scoped RX handling for the Stage 4
+   block operations; `make clean` leaving diagnostic objects; the deferred FAT items
+   (directory-sector cache, FAT window).
 5. Stage 7 — DOCUMENTATION AND KILO68K 1.0 RELEASE (full README update included).
 
 **Reference baseline for 6A comparisons:** `85191c4` / KILOS3.BIN (identity above), kept
@@ -805,3 +822,102 @@ No offline filesystem check of the card was performed after the test. Evidence:
 frame; selection movement uses partial redraw and was observed to be noticeably more
 responsive. Extending row-level partial redraw (or scrolling) to normal-mode navigation is
 a possible Stage 6B improvement, to be decided from measurements.
+
+## Stage 5 — EDIT-FIND/REPLACE (complete, hardware validated, 2026-12-22/27)
+
+**Scope (5A design and R1 addendum, owner decisions D1–D12, E1–E8):**
+- Keys: Ctrl-F Find, Ctrl-N or F3 (SS3 `R`, CSI `13~`) Next, Ctrl-P Previous, Ctrl-E
+  Replace; Tab in the Find/Replace prompt toggles case sensitivity (labels `Find: ` /
+  `Find [Case]: `, `Replace: `, `Block replace: `, `With: `). Texts up to 64 characters,
+  printable ASCII, line-editor keys (Stage 1) with horizontal scrolling.
+- Search: KMP with a fast path for the first byte, optional ASCII case folding, forwards
+  and backwards over the whole document with wraparound (`FOUND (WRAPPED)`), overlapping
+  occurrences for Next/Previous; `NOT FOUND`, `SEARCH CANCELLED` and every other no-edit
+  path restore cursor, view and selection exactly (`editor_mark_save`/`restore`).
+- Match highlight: separate state (`match_active/off/len`), reverse video, status `| MATCH`;
+  never shown together with a selection; cleared by any key other than Next, Previous and
+  Help.
+- Replace: from the cursor to the end of the document, or within the selected block;
+  dialog `Replace? (y)es (n)o (a)ll  Esc=stop`. Replace All = count, capacity preflight
+  (`find_fits`, `REPLACE REFUSED: DOCUMENT FULL (NEEDS n B)`), fresh confirmation
+  `Replace k occurrences? (y/n)` / `Replace k of n matches? (y/n)`, then the
+  non-overlapping mutation (leftmost first). Matches whose bytes already equal the
+  replacement are skipped and reported as `UNCHANGED`; `NO CHANGE NEEDED` when none would
+  change.
+- Operation-scoped input mode (`terminal_op_begin/_service/_cancelled/_end`): searches and
+  counts pump the DUART into a scanner only (the software FIFO never grows, input is
+  discarded); a lone Esc (> 100 ms) cancels; the mutation runs in discard mode and is
+  followed by an input boundary, so typed-ahead keys never answer a question.
+  `FIND_SERVICE_STEPS` 16. Accepted deviation B-R1: input already queued when an
+  operation starts is consumed by it.
+- 5D-R1 correction: one accounted step per counted match in `find_count`; the work between
+  RX services is bounded by 3 × 16 units (host work counter).
+- Help: FIND AND REPLACE section.
+- Files: new `find.c/.h`, `findcmd.c/.h`, `kclock.c`, `tests/hostclock.c`,
+  `tests/test_find.c`, `tests/test_find_rx.c`, `tests/test_find_ui.c`; changed
+  `editor.c/.h` (match highlight, `editor_goto_offset`, `editor_splice`, marks), `terminal.c/.h`
+  (operation mode, keys), `main.c`, `prompt.c/.h` (`prompt_text`, `prompt_choice`,
+  `prompt_confirm_fresh`), `lineedit.c/.h` (`lineedit_set_width`), `help.c`, `perf.c` (P5),
+  `tests/Makefile`, `tests/test.c`, `tests/test_open.c`, `tests/test_block_keys.c`,
+  `tests/test_lineedit.c`. sdfat, file I/O, E0, E2, read-back verification and the write
+  latch are unchanged.
+
+**Host:** 41/41 host targets rc 0 with sanitizers; `test_find` 284 869 checks including
+the dense suite (maximum work between services ≤ 33 units, bound 48). Mutation testing:
+5B 23/24, 5C 11/12 caught; the original (pre-R1) count loop fails both new dense tests.
+
+**Candidates** (isolated builds: `git archive e13f088` + the 25 Stage 5 files; libraries
+`clobber`, `all`, `install` and application with `EXTRA_CFLAGS="-g -O2 -DFATFS_DIR_EOD=1"`,
+the instrumented build with `-DKILO_PERF` added; control: unmodified `e13f088` built the
+same way equals KILOS4C.BIN):
+
+| Image | Size | CRC-32 | SHA-256 |
+|---|---:|---|---|
+| **K5DR1.BIN** (production) | 95 592 | `0x760AB320` | `a1e9f82fac4c2e2ac6fab35485a7612e507d90d04a60883edb5403a2d5f33010` |
+| **K5R1PERF.BIN** (`KILO_PERF`) | 111 256 | `0x9365A3DF` | `53177fb755f9bf777c9c07a66d77c6d11862e282fd1e81473c7f713eb2ae536a` |
+
+K5DR1: text 95 565 B, bss 486 308 B, `_end` 0x9010C; 423 668 B remain below the stack floor
+0xF7800. KILOS5C/K5CPERF (5C, with the dense-count defect) are historical only.
+
+**Emulator (5D, 5D-R1):** functional with file I/O (Save, reopen, clean Ctrl-S; fatcheck 0
+errors, `fsck.fat -n` rc 0, no `KILOSAVE.TMP`), stress, dense count, old/new comparison and
+performance sessions CLEAN PASS; the 5D run found the dense-count defect (no RX service and
+no cancellation while counting dense single-byte matches), fixed in 5D-R1. The Stage 5E
+runbook was dry-run in the emulator (`20261222-194515-c04a`, CLEAN PASS, 42 checks).
+Invalid sessions were harness errors only (recorded in the evidence).
+
+**Hardware (5E, owner-reported, 2026-12-27):** exact K5DR1.BIN and K5R1PERF.BIN on the
+rosco_m68k (MC68010 10 MHz, 5 MiB), Tera Term COM6 38400 8N1 80×25, operational card.
+**All functional steps PASS, no blocking defect:** Find forwards/backwards, F3, wraparound,
+case sensitivity, block-restricted Replace with selection restoration, interactive Replace
+and Replace All, rejection of a premature Replace All confirmation, Save
+(`SAVED AND VERIFIED 120 B LF CRC=F2113A46`, expected `F2113A46`), verified reopen and clean
+Ctrl-S, Esc cancellation including the dense count, held Down autorepeat without unexpected
+cancellation or inserted text, normal editing after every operation. No unexpected
+dense-count cancellation was observed. Physical evidence (prefix ticks are 10 ms):
+
+| Measurement (K5R1PERF) | Hardware | Emulator |
+|---|---|---|
+| P5, 2 000 calls: op-mode pump / full service | 33 / 70 t and 33 / 71 t (165 / 350–355 µs per call, ≈ 2.14×) | 32–33 / 67–68 t (165 / 340 µs) |
+| S5BIG unsuccessful search `ZZQ` | `[T260 G0 S132153 V8260 E8260]` (2.60 s) | T258–259, same S/V/E |
+| S5DENSE Replace All count, declined | `[T0 G214 C1960 M0 S131072 V16385 E16385]` (count 19.60 s) | count ≈ 18.4–18.7 s (production) |
+| Replace All 1 163 × `the`→`THE` (S5BIG, K5DR1) | ≈ 5–8 s, manual, approximate | mutation 9.2–9.6 s |
+| Open S5BIG / S5DENSE (perf report) | 14.17 s / 13.86 s, 287 / 276 SD reads, 0 failures, 0 writes, all CHECK OK | — |
+
+Counter meanings (`findcmd.c`): T search, G cursor positioning to the match, C count,
+M mutation (ticks); S accounted search steps; V operation-mode RX services; E services
+that found no input byte. In the dense row V includes the services of the 2.14 s cursor
+walk to the first match (emulator: a far-match positioning adds ≈ 8 300); the count's own
+services are not shown separately, so the hardware dense-count interval (≈ 2.4 ms) is an
+estimate. The perf report banner still reads `K6A1B-PERF r1` (historical label, kept).
+Hardware searches and P5 agree with the emulator within ≈ 1–5 %; the manual Replace All
+timing is lower than the emulated mutation and is not a precise benchmark. No PC-side card
+check was performed after the test. These manual tests are not a full-line-rate DUART
+qualification and give no guaranteed worst-case RX bound.
+
+**Accepted limitation (owner, 2026-12-22, confirmed after 5E):** the dense-count RX
+interval (see "Known limitations") is accepted for 1.0; option (c) a lighter count loop
+(preferred) or (b) weighted accounting are Stage 6B candidates.
+
+Evidence (private): `kilo68k_diag/KILO68K_STAGE5_FIND_REPLACE_EVIDENCE_2026-12-22/` and the
+supplement `kilo68k_diag/KILO68K_STAGE5E_HARDWARE_ACCEPTANCE_2026-12-27.md`.

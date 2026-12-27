@@ -417,6 +417,22 @@ int perf_microbench(void) {
     nrows = 0;
     row_begin(); put("=== " PERF_VERSION " BENCH #"); dec(op.number); put(" (read-only)"); row_end();
 
+    /* Stage 5C: RX service cost without SD access: the operation-mode pump
+     * (one firmware poll) against the full service (mode switches + poll),
+     * 2000 calls each, normally with an idle line. */
+    if (terminal_op_begin(TERMINAL_OP_DISCARD, perf_now) < 0) return -1;
+    t_a = perf_now();
+    for (i = 0; i < 2000U; ++i)
+        if (terminal_op_service() < 0) { (void)terminal_op_end(); return -1; }
+    t_a = perf_now() - t_a;
+    if (terminal_op_end() < 0) return -1;
+    t_b = perf_now();
+    for (i = 0; i < 2000U; ++i)
+        if (terminal_service_rx() < 0) return -1;
+    t_b = perf_now() - t_b;
+    row_begin(); put("P5 RX service 2000x: op-mode pump "); dec(t_a); put(" t, full service ");
+    dec(t_b); put(" t"); row_end();
+
     t = perf_now();
     if (!mounted_before) mount_rc = (int)fio_mount();
     t = perf_now() - t;

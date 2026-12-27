@@ -1147,8 +1147,9 @@ static void parser_tests(void) {
     assert(e.line_count == 1);
     const int normal[] = {27,'[','D',27,'O','C',27,'[','H',27,'O','F',
                           27,'[','3','~',27,'[','7','~',27,'[','8','~',8,127,28,9};
+    /* Stage 5C: Tab (9) is the KEY_TAB event (ignored by the main loop). */
     const int keys[] = {KEY_LEFT,KEY_RIGHT,KEY_HOME,KEY_END,KEY_DELETE,
-                        KEY_HOME,KEY_END,KEY_BACKSPACE,KEY_BACKSPACE};
+                        KEY_HOME,KEY_END,KEY_BACKSPACE,KEY_BACKSPACE,KEY_TAB};
     PARSE(normal, keys);
     const int recovery[] = {27,27,'[','D',27,-1,'x',27,'[','9','~','y',
                             27,'[',-1,13,'3','~','z',27,']','a','b',10,-1,'v'};

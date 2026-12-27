@@ -196,7 +196,30 @@ static void test_random(void) {
     }
 }
 
+/* Stage 5C: a width change keeps the text and cursor and re-establishes the
+ * view rules (used when Tab changes the Find/Replace prompt label). */
+static void test_set_width(void) {
+    struct lineedit l;
+    char text[65], view[80];
+    unsigned int i, w;
+    for (w = LINEEDIT_MIN_WIDTH; w <= 70U; ++w) {
+        lineedit_init(&l, text, 64, 66, NULL);
+        for (i = 0; i < 64; ++i) assert(lineedit_key(&l, 'a' + (int)(i % 26U)) == 1);
+        for (i = 0; i < w % 40U; ++i) (void)lineedit_key(&l, KEY_LEFT);
+        lineedit_set_width(&l, w);
+        assert(l.width == w && l.length == 64 && l.cursor == 64U - w % 40U);
+        check_view(&l);
+        assert(lineedit_view(&l, view) <= w);
+        lineedit_set_width(&l, 66);
+        check_view(&l);
+        ++checks;
+    }
+    lineedit_set_width(&l, 1);
+    assert(l.width == LINEEDIT_MIN_WIDTH);
+}
+
 int main(void) {
+    test_set_width();
     test_basic();
     test_capacity_and_prefill();
     test_view();

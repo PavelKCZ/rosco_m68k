@@ -17,6 +17,9 @@ static char path[FIO_PATH_MAX + 1U];
 static struct lineedit edit;
 static const char *label;
 static unsigned int label_length;
+/* Stage 5C: text prompts may switch between two labels with Tab. */
+static const char *const *labels;
+static int *toggle;
 static int discard_confirmed;
 
 void prompt_reset(void) { path[0] = '\0'; discard_confirmed = 0; }
@@ -105,6 +108,16 @@ static int confirm_key(int key) {
     return PR_NONE;
 }
 
+/* Stage 5C: y/n/a/Esc for the interactive Replace dialog. */
+static int choice_key(int key) {
+    if (key == 'y' || key == 'Y') return PR_ACCEPT;
+    if (key == 'n' || key == 'N') return PR_NO;
+    if (key == 'a' || key == 'A') return PR_ALL;
+    if (key == PROMPT_ESC) return PR_CANCEL;
+    if (key == KEY_QUIT) return PR_QUIT;
+    return PR_NONE;
+}
+
 /* Quit confirmation: Ctrl-Q never confirms and never nests. */
 static int quit_key(int key) {
     if (key == 'y' || key == 'Y') return PR_ACCEPT;
@@ -125,10 +138,22 @@ int prompt_wait_dismiss(void) {
     }
 }
 
+static void set_label(const char *text) {
+    label = text;
+    for (label_length = 0; text[label_length]; ++label_length) {}
+}
+
 static int path_key(int key) {
     if (key == KEY_QUIT) return PR_QUIT;
     if (key == PROMPT_ESC) return PR_CANCEL;
     if (key == KEY_ENTER) return PR_ACCEPT;
+    /* Stage 5C: Tab flips the caller's flag and the label (row 25 only). */
+    if (key == KEY_TAB && toggle) {
+        *toggle = !*toggle;
+        set_label(labels[*toggle]);
+        lineedit_set_width(&edit, EDITOR_MESSAGE_MAX - label_length);
+        return PR_NONE;
+    }
     (void)lineedit_key(&edit, key);
     return PR_NONE;
 }
@@ -174,9 +199,18 @@ static int ask(struct editor *e, int (*handle)(int key), int is_path) {
 }
 
 int prompt_path(struct editor *e, const char *text, const char *prefill) {
-    label = text;
-    for (label_length = 0; text[label_length]; ++label_length) {}
+    set_label(text);
+    toggle = NULL;
     lineedit_init(&edit, path, FIO_PATH_MAX, EDITOR_MESSAGE_MAX - label_length, prefill);
+    return ask(e, path_key, 1);
+}
+
+int prompt_text(struct editor *e, const char *const text_labels[2], char *buffer,
+                unsigned int capacity, const char *prefill, int *flag) {
+    labels = text_labels;
+    toggle = flag;
+    set_label(text_labels[flag ? *flag != 0 : 0]);
+    lineedit_init(&edit, buffer, capacity, EDITOR_MESSAGE_MAX - label_length, prefill);
     return ask(e, path_key, 1);
 }
 
@@ -189,6 +223,22 @@ int prompt_confirm(struct editor *e, const char *question) {
     prompt_line_add(question);
     editor_set_message(e, line, (uint8_t)(n + 1U));
     return ask(e, confirm_key, 0);
+}
+
+int prompt_choice(struct editor *e, const char *question) {
+    unsigned int n = 0;
+    while (question[n]) ++n;
+    /* input boundary: a typed-ahead or autorepeated answer never counts */
+    if (terminal_discard_input() < 0) return -1;
+    prompt_line_reset();
+    prompt_line_add(question);
+    editor_set_message(e, line, (uint8_t)(n + 1U));
+    return ask(e, choice_key, 0);
+}
+
+int prompt_confirm_fresh(struct editor *e, const char *question) {
+    if (terminal_discard_input() < 0) return -1;
+    return prompt_confirm(e, question);
 }
 
 #define QUIT_TEXT "Unsaved changes. Discard them and quit? (y/n) "

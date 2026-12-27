@@ -39,6 +39,11 @@ void lineedit_init(struct lineedit *l, char *text, unsigned int capacity,
     fix_view(l);
 }
 
+void lineedit_set_width(struct lineedit *l, unsigned int width) {
+    l->width = width < LINEEDIT_MIN_WIDTH ? LINEEDIT_MIN_WIDTH : width;
+    fix_view(l);
+}
+
 static void remove_at(struct lineedit *l, unsigned int at) {
     unsigned int i;
     for (i = at; i < l->length; ++i) l->text[i] = l->text[i + 1U];   /* moves the NUL too */

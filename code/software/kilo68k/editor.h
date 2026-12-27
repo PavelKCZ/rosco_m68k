@@ -90,6 +90,12 @@ struct editor {
     /* Stage 4C: incremented on every content change (editing keys, block
      * operations, editor_load); lets the renderer detect a changed text. */
     uint32_t edits;
+    /* Stage 5B EDIT-FIND: the highlighted search match [match_off,
+     * match_off + match_len) while match_active. Never active together with
+     * a selection; cleared by every content change and by the selection
+     * commands. */
+    uint8_t match_active;
+    uint32_t match_off, match_len;
 };
 
 /* 0 on success; -1 for NULL storage or capacity outside 1..MAX. */
@@ -205,5 +211,49 @@ int editor_delete_selection(struct editor *e);
  * (0 for count == 0, nothing changes). */
 #define EDITOR_INSERT_FULL 2
 int editor_insert_block(struct editor *e, const char *data, uint32_t count);
+
+/* ---- Stage 5B EDIT-FIND/REPLACE core ---- */
+
+/* Highlight the match [offset, offset + length) (length >= 1, inside the
+ * document, no active selection). 1 on success, -1 otherwise. */
+int editor_set_match(struct editor *e, uint32_t offset, uint32_t length);
+/* Remove the match highlight: 1 if one was shown, 0 otherwise. */
+int editor_clear_match(struct editor *e);
+/* Move the cursor to the logical offset (0..length) with the minimal view
+ * change (as cursor movement). Walks the lines between the old and the new
+ * cursor (RX-serviced). The selection and the text are unchanged.
+ * 1 moved, 0 already there, -1 invalid offset/state or RX failure. */
+int editor_goto_offset(struct editor *e, uint32_t offset);
+
+/* Longest range and replacement accepted by editor_splice (the find/replace
+ * strings are at most this long). */
+#define EDITOR_SPLICE_MAX 64U
+/* Replace the logical range [at, at + count) by the replacement bytes as one
+ * edit. Neither range nor replacement may contain '\n' (the line structure
+ * is unchanged) and the replacement must be printable; no selection may be
+ * active. A byte-identical replacement changes nothing and returns 0 (dirty
+ * and edits untouched). Growth beyond the free capacity is refused with only
+ * the DOCUMENT FULL diagnostic changed (EDITOR_INSERT_FULL). On success
+ * (1): dirty is set, edits incremented, the match highlight cleared, and the
+ * cursor, its line and the view top are adjusted in O(1): a cursor after the
+ * range shifts with it, a cursor inside it moves to at. With cursor_after
+ * the cursor must be on the line of the range; it moves to at + rcount.
+ * -1 for invalid arguments or state, or an RX service failure (the gap move
+ * keeps the text intact; nothing is committed before every byte is valid). */
+int editor_splice(struct editor *e, uint32_t at, uint32_t count,
+                  const char *replacement, uint32_t rcount, int cursor_after);
+
+/* Cursor, view and selection snapshot (no text). Restoring is allowed only
+ * while the text is unchanged (same edits counter); it brings back the
+ * cursor, view, selection and diagnostic exactly and clears a match
+ * highlight. 0 restored, -1 refused (the text changed or invalid state). */
+struct editor_mark {
+    uint32_t cy, cx, line_start, line_length, rowoff, coloff, top_start;
+    uint32_t anchor_off, anchor_line, anchor_col, anchor_line_start, anchor_line_length;
+    uint32_t edits;
+    uint8_t sel_active, diagnostic;
+};
+void editor_mark_save(const struct editor *e, struct editor_mark *m);
+int editor_mark_restore(struct editor *e, const struct editor_mark *m);
 
 #endif
